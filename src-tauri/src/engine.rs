@@ -614,7 +614,7 @@ fn is_known_english(s: &str) -> bool {
             | "mut" | "pub" | "use" | "for" | "the" | "and" | "but" | "not" | "you" | "all"
             | "can" | "had" | "her" | "was" | "one" | "our" | "out" | "day" | "get" | "has"
             | "him" | "his" | "how" | "man" | "new" | "now" | "old" | "see" | "two" | "way"
-            | "who" | "did" | "its" | "put" | "say" | "she" | "too" | "wtf" | "vpn" | "dns"
+            | "who" | "did" | "its" | "put" | "say" | "she" | "too" | "vpn" | "dns"
             | "cpu" | "gpu" | "ram" | "ssd" | "hdd" | "usb" | "exe" | "zip" | "pdf" | "png"
             | "jpg" | "mp3" | "mp4" | "wav" | "flac" | "txt" | "csv" | "xml" | "svg"
     )
