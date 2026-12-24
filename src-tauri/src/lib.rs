@@ -134,7 +134,6 @@ pub fn run() {
                 data_dir: data_dir.clone(),
             });
 
-            // Системный трей
             let open_i = MenuItem::with_id(app, "open", "Открыть RemKeys", true, None::<&str>)?;
             let pause_i = MenuItem::with_id(app, "pause", "Пауза / Возобновить", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
@@ -156,9 +155,7 @@ pub fn run() {
                             }
                         }
                     }
-                    "quit" => {
-                        app.exit(0);
-                    }
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
