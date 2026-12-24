@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::dict::{fold_yo, Dict};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutLang {
@@ -10,7 +11,6 @@ pub enum LayoutLang {
 pub struct Correction {
     pub backspaces: usize,
     pub replacement: String,
-    pub restore_text: String,
     pub switch_layout: Option<LayoutLang>,
     pub saved_keystrokes: u64,
 }
@@ -23,9 +23,10 @@ struct UndoState {
 }
 
 pub struct TextEngine {
-    typed_keys: Vec<(u32, bool, bool)>, // (vk, shifted, caps)
-    prev_word: Option<String>,
+    typed_keys: Vec<(u32, bool, bool)>,
+    prev_words: Vec<String>,
     prev_word_ended_punct: bool,
+    prev_trailing_comma_inserted: bool,
     sentence_start: bool,
     last_undo: Option<UndoState>,
 }
@@ -34,8 +35,9 @@ impl Default for TextEngine {
     fn default() -> Self {
         Self {
             typed_keys: Vec::new(),
-            prev_word: None,
+            prev_words: Vec::new(),
             prev_word_ended_punct: false,
+            prev_trailing_comma_inserted: false,
             sentence_start: false,
             last_undo: None,
         }
@@ -43,19 +45,21 @@ impl Default for TextEngine {
 }
 
 impl TextEngine {
-    pub fn reset_word(&mut self) {
-        self.typed_keys.clear();
-    }
-
     pub fn reset_context(&mut self) {
         self.typed_keys.clear();
-        self.prev_word = None;
+        self.prev_words.clear();
         self.prev_word_ended_punct = false;
+        self.prev_trailing_comma_inserted = false;
         self.sentence_start = false;
     }
 
     pub fn pop_key(&mut self) {
-        self.typed_keys.pop();
+        if self.typed_keys.pop().is_none() {
+            self.prev_words.clear();
+            self.prev_word_ended_punct = false;
+            self.prev_trailing_comma_inserted = false;
+            self.sentence_start = false;
+        }
     }
 
     pub fn push_key(&mut self, vk: u32, shifted: bool, caps: bool, lang: LayoutLang) -> Option<char> {
@@ -72,10 +76,11 @@ impl TextEngine {
             .map(|u| (u.backspaces_to_undo, u.restore_text, u.restore_layout))
     }
 
-    pub fn on_space(&mut self, active_lang: LayoutLang, cfg: &AppConfig) -> Option<Correction> {
+    pub fn on_space(&mut self, active_lang: LayoutLang, cfg: &AppConfig, dict: &Dict) -> Option<Correction> {
         if self.typed_keys.is_empty() {
-            self.prev_word = None;
+            self.prev_words.clear();
             self.prev_word_ended_punct = false;
+            self.prev_trailing_comma_inserted = false;
             return None;
         }
 
@@ -101,7 +106,6 @@ impl TextEngine {
         let ends_sentence = trail_punct.contains('.')
             || trail_punct.contains('!')
             || trail_punct.contains('?');
-
         let raw_lower = raw_word.to_lowercase();
         let stem_lower = stem_raw.to_lowercase();
 
@@ -109,51 +113,32 @@ impl TextEngine {
         if let Some(exact) = cfg.my_words.iter().find(|w| w.to_lowercase() == stem_lower) {
             let desired = format!("{exact}{trail_punct}");
             let corr = if desired != raw_word {
-                let backspaces = raw_word.chars().count() + 1;
-                let repl = format!("{desired} ");
-                let orig = format!("{raw_word} ");
-                self.last_undo = Some(UndoState {
-                    backspaces_to_undo: repl.chars().count(),
-                    restore_text: orig.clone(),
-                    restore_layout: None,
-                });
-                Some(Correction {
-                    backspaces,
-                    replacement: repl,
-                    restore_text: orig,
-                    switch_layout: None,
-                    saved_keystrokes: 2,
-                })
+                self.make_word_corr(&raw_word, &desired, None, 2)
             } else {
                 None
             };
-            self.advance_context(desired, ends_sentence, !trail_punct.is_empty());
+            self.push_context(desired, ends_sentence, !trail_punct.is_empty(), false);
             return corr;
         }
 
         // 2. Слово дважды ("в в магазин" -> "в магазин")
-        if cfg.rule_repeat_word
-            && !self.prev_word_ended_punct
-            && !raw_word.is_empty()
-            && trail_punct.is_empty()
-        {
-            if let Some(prev) = &self.prev_word {
+        if cfg.rule_repeat_word && !self.prev_word_ended_punct && trail_punct.is_empty() {
+            if let Some(prev) = self.prev_words.last() {
                 if prev.to_lowercase() == raw_lower
                     && raw_word.chars().all(|c| c.is_alphabetic())
-                    && !matches!(raw_lower.as_str(), "ха" | "хи" | "хе" | "да" | "ну" | "а" | "о")
+                    && !matches!(raw_lower.as_str(), "ха" | "хи" | "хе" | "да" | "ну" | "а" | "о" | "бля")
                 {
                     let backspaces = raw_word.chars().count() + 1;
-                    let orig = format!("{raw_word} ");
                     self.last_undo = Some(UndoState {
                         backspaces_to_undo: 0,
-                        restore_text: orig.clone(),
+                        restore_text: format!("{raw_word} "),
                         restore_layout: None,
                     });
                     self.sentence_start = false;
+                    self.prev_trailing_comma_inserted = false;
                     return Some(Correction {
                         backspaces,
                         replacement: String::new(),
-                        restore_text: orig,
                         switch_layout: None,
                         saved_keystrokes: backspaces as u64,
                     });
@@ -170,27 +155,14 @@ impl TextEngine {
                 } else {
                     expanded
                 };
-                let full_repl = format!("{final_word}{trail_punct} ");
-                let orig = format!("{raw_word} ");
-                let backspaces = orig.chars().count();
-                let saved = full_repl.chars().count().saturating_sub(backspaces) as u64 + 1;
-                self.last_undo = Some(UndoState {
-                    backspaces_to_undo: full_repl.chars().count(),
-                    restore_text: orig.clone(),
-                    restore_layout: None,
-                });
-                self.advance_context(final_word, ends_sentence, !trail_punct.is_empty());
-                return Some(Correction {
-                    backspaces,
-                    replacement: full_repl,
-                    restore_text: orig,
-                    switch_layout: None,
-                    saved_keystrokes: saved,
-                });
+                let desired = format!("{final_word}{trail_punct}");
+                let corr = self.make_word_corr(&raw_word, &desired, None, 0);
+                self.push_context_multi(&final_word, ends_sentence, !trail_punct.is_empty(), false);
+                return corr;
             }
         }
 
-        // 4. Встроенные сокращения ("Готовые сокращения")
+        // 4. Готовые сокращения
         if cfg.builtin_shortcuts {
             if let Some(expansion) = lookup_builtin_shortcut(&stem_lower) {
                 let expanded = apply_case_hint(&stem_raw, expansion);
@@ -199,44 +171,27 @@ impl TextEngine {
                 } else {
                     expanded
                 };
-                let full_repl = format!("{final_word}{trail_punct} ");
-                let orig = format!("{raw_word} ");
-                let backspaces = orig.chars().count();
-                let saved = full_repl.chars().count().saturating_sub(backspaces) as u64 + 1;
-                self.last_undo = Some(UndoState {
-                    backspaces_to_undo: full_repl.chars().count(),
-                    restore_text: orig.clone(),
-                    restore_layout: None,
-                });
-                self.advance_context(final_word, ends_sentence, !trail_punct.is_empty());
-                return Some(Correction {
-                    backspaces,
-                    replacement: full_repl,
-                    restore_text: orig,
-                    switch_layout: None,
-                    saved_keystrokes: saved,
-                });
+                let desired = format!("{final_word}{trail_punct}");
+                let corr = self.make_word_corr(&raw_word, &desired, None, 0);
+                self.push_context_multi(&final_word, ends_sentence, !trail_punct.is_empty(), false);
+                return corr;
             }
         }
 
-        // 5. Автопереключение раскладки
-        let mut target_word = raw_word.clone();
+        // 5. Автопереключение раскладки (EN -> RU через 150k словарь, RU -> EN по компактному списку)
         let mut switch_layout: Option<LayoutLang> = None;
         let mut used_stem = stem_raw.to_string();
         let mut used_punct = trail_punct.to_string();
 
         if cfg.fix_layout && !looks_like_url_or_code(&raw_word) {
-            let should_switch = should_convert_layout(&raw_word, &alt_word, active_lang, &cfg.mode);
-            if should_switch {
-                target_word = alt_word;
+            if should_convert_layout(&raw_word, &alt_word, active_lang, &cfg.mode, dict) {
                 switch_layout = Some(alt_lang);
-                let (s, p) = split_trailing_punct(&target_word);
+                let (s, p) = split_trailing_punct(&alt_word);
                 used_stem = s.to_string();
                 used_punct = p.to_string();
             } else if !trail_punct.is_empty() && stem_raw.chars().count() >= 2 {
                 let (alt_stem, _) = split_trailing_punct(&alt_word);
-                if should_convert_layout(stem_raw, alt_stem, active_lang, &cfg.mode) {
-                    target_word = format!("{alt_stem}{trail_punct}");
+                if should_convert_layout(stem_raw, alt_stem, active_lang, &cfg.mode, dict) {
                     used_stem = alt_stem.to_string();
                     used_punct = trail_punct.to_string();
                     switch_layout = Some(alt_lang);
@@ -249,113 +204,406 @@ impl TextEngine {
             used_stem = fix_double_caps(&used_stem);
         }
 
-        // 7. Буква ё
-        if cfg.rule_yo {
+        // 7. Русские опечатки и разделение слипшихся слов
+        let prev1_lower = self.prev_words.last().map(|s| s.to_lowercase());
+        if is_cyrillic_only(&used_stem)
+            && !is_all_caps_or_camel(&used_stem)
+            && !is_protected_slang(&used_stem.to_lowercase())
+        {
+            let lower = used_stem.to_lowercase();
+            let folded = fold_yo(&lower);
+            let mut fixed_by_table = false;
+
+            if cfg.fix_typos {
+                if let Some(ctx_fix) = lookup_context_typo(prev1_lower.as_deref(), &folded) {
+                    used_stem = apply_case_hint(&used_stem, ctx_fix);
+                    fixed_by_table = true;
+                } else if let Some(exact_fix) = lookup_exact_ru_typo(&folded) {
+                    used_stem = apply_case_hint(&used_stem, exact_fix);
+                    fixed_by_table = true;
+                }
+            }
+
+            if !fixed_by_table && cfg.fix_spaces {
+                if let Some(split_fix) = lookup_exact_ru_split(&folded) {
+                    used_stem = apply_case_hint(&used_stem, split_fix);
+                    fixed_by_table = true;
+                }
+            }
+
+            if !fixed_by_table && dict.info(&folded).is_none() {
+                let elongated = has_triple_char(&folded);
+                if !elongated || cfg.mode == "bold" {
+                    let max_rank_d1 = match cfg.mode.as_str() {
+                        "careful" => 40_000,
+                        "bold" => 150_000,
+                        _ => 100_000,
+                    };
+                    let mut done = false;
+
+                    if cfg.fix_typos {
+                        if let Some((cand, _, freq)) = dict.suggest(&folded, 1, max_rank_d1) {
+                            if cfg.mode != "careful" || freq >= 400 {
+                                used_stem = apply_case_hint(&used_stem, &cand);
+                                done = true;
+                            }
+                        }
+                    }
+
+                    if !done && cfg.fix_spaces && folded.chars().count() >= 6 {
+                        let max_rank_seg = if cfg.mode == "careful" { 25_000 } else { 65_000 };
+                        if let Some(seg) = dict.segment(&folded, max_rank_seg) {
+                            used_stem = apply_case_hint(&used_stem, &seg);
+                            done = true;
+                        }
+                    }
+
+                    if !done && cfg.fix_typos && cfg.mode != "careful" && folded.chars().count() >= 6 {
+                        let max_rank_d2 = if cfg.mode == "bold" { 20_000 } else { 12_000 };
+                        if let Some((cand, _, freq)) = dict.suggest(&folded, 2, max_rank_d2) {
+                            if freq >= 1_500 {
+                                used_stem = apply_case_hint(&used_stem, &cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Базовое согласование окончаний (род после он/она)
+        if cfg.rule_endings && !self.prev_word_ended_punct && !used_stem.contains(' ') {
+            if let Some(p1) = prev1_lower.as_deref() {
+                if let Some(fixed_end) = fix_past_gender(p1, &used_stem.to_lowercase()) {
+                    used_stem = apply_case_hint(&used_stem, fixed_end);
+                }
+            }
+        }
+
+        // 9. Буква ё (после словаря, чтобы восстанавливать ё даже в исправленных словах)
+        if cfg.rule_yo && !used_stem.contains(' ') {
             let lower = used_stem.to_lowercase();
             if let Some(with_yo) = lookup_yo(&lower) {
                 used_stem = apply_case_hint(&used_stem, with_yo);
             }
         }
 
-        // 8. Имена и города
-        if cfg.rule_names_cities {
+        // 10. Имена и города
+        if cfg.rule_names_cities && !used_stem.contains(' ') {
             let lower = used_stem.to_lowercase();
             if is_name_or_city(&lower) {
                 used_stem = capitalize_first(&used_stem);
             }
         }
 
-        // 9. Начало предложения
+        // 11. Начало предложения
         if cfg.rule_sentence_start && self.sentence_start {
             used_stem = capitalize_first(&used_stem);
         }
 
         let candidate = format!("{used_stem}{used_punct}");
+        let curr_lower = used_stem.to_lowercase();
+        let curr_has_punct = !used_punct.is_empty();
+        let new_ends_sentence = used_punct.contains('.')
+            || used_punct.contains('!')
+            || used_punct.contains('?');
 
-        // 10. Базовые запятые перед "но", "а", "что", "чтобы", "если", "который..."
-        let mut insert_comma_before = false;
-        if cfg.rule_commas && !self.prev_word_ended_punct {
-            if let Some(prev) = &self.prev_word {
-                let prev_l = prev.to_lowercase();
-                let curr_l = used_stem.to_lowercase();
-                let is_conj = matches!(
-                    curr_l.as_str(),
-                    "но" | "а" | "что" | "чтобы" | "если" | "который" | "которая" | "которое" | "которые"
-                );
-                let prev_is_guard = matches!(
-                    prev_l.as_str(),
-                    "и" | "или" | "да" | "ни" | "а" | "но" | "не" | "же" | "ли" | "бы"
-                        | "потому" | "так" | "того" | "тем" | "в" | "на" | "с" | "к"
-                        | "о" | "у" | "за" | "из" | "от" | "по" | "до"
-                );
-                if is_conj && !prev_is_guard && prev.chars().all(|c| c.is_alphabetic()) {
-                    insert_comma_before = true;
+        // 12. Умные запятые
+        if cfg.rule_commas && !used_stem.contains(' ') {
+            let n_prev = self.prev_words.len();
+
+            // 12а. Откат запятой в "конечно, же" -> "конечно же"
+            if self.prev_trailing_comma_inserted
+                && prev1_lower.as_deref() == Some("конечно")
+                && curr_lower == "же"
+            {
+                let orig = format!(", {raw_word} ");
+                let repl = format!(" {candidate} ");
+                let backspaces = orig.chars().count();
+                self.last_undo = Some(UndoState {
+                    backspaces_to_undo: repl.chars().count(),
+                    restore_text: orig,
+                    restore_layout: switch_layout.map(|_| active_lang),
+                });
+                self.push_context(used_stem, new_ends_sentence, curr_has_punct, false);
+                return Some(Correction {
+                    backspaces,
+                    replacement: repl,
+                    switch_layout,
+                    saved_keystrokes: 1,
+                });
+            }
+
+            if !self.prev_word_ended_punct {
+                let p1 = n_prev.checked_sub(1).map(|i| self.prev_words[i].as_str());
+                let p2 = n_prev.checked_sub(2).map(|i| self.prev_words[i].as_str());
+                let p3 = n_prev.checked_sub(3).map(|i| self.prev_words[i].as_str());
+                let p1l = p1.map(|s| s.to_lowercase());
+                let p2l = p2.map(|s| s.to_lowercase());
+                let p3l = p3.map(|s| s.to_lowercase());
+
+                // 12б. Трёхсловные вводные: "на самом деле", "по крайней мере", "в любом случае"
+                if let (Some(w2), Some(w1), Some(l2), Some(l1)) =
+                    (p2, p1, p2l.as_deref(), p1l.as_deref())
+                {
+                    if is_three_word_intro(l2, l1, &curr_lower) && !curr_has_punct {
+                        let before_ok = p3l.as_deref().map_or(false, |w| !is_comma_guard(w));
+                        let (orig, repl) = if before_ok {
+                            (
+                                format!(" {w2} {w1} {raw_word} "),
+                                format!(", {w2} {w1} {candidate}, "),
+                            )
+                        } else if p3.is_none() {
+                            (
+                                format!("{w2} {w1} {raw_word} "),
+                                format!("{w2} {w1} {candidate}, "),
+                            )
+                        } else {
+                            (
+                                format!("{w2} {w1} {raw_word} "),
+                                format!("{w2} {w1} {candidate}, "),
+                            )
+                        };
+                        let backspaces = orig.chars().count();
+                        self.last_undo = Some(UndoState {
+                            backspaces_to_undo: repl.chars().count(),
+                            restore_text: orig,
+                            restore_layout: switch_layout.map(|_| active_lang),
+                        });
+                        self.push_context(used_stem, new_ends_sentence, true, true);
+                        return Some(Correction {
+                            backspaces,
+                            replacement: repl,
+                            switch_layout,
+                            saved_keystrokes: 2,
+                        });
+                    }
+                }
+
+                // 12в. Двухсловные вводные: "к сожалению", "честно говоря", "кроме того"...
+                if let (Some(w1), Some(l1)) = (p1, p1l.as_deref()) {
+                    if is_two_word_intro(l1, &curr_lower) && !curr_has_punct {
+                        let before_ok = p2l.as_deref().map_or(false, |w| !is_comma_guard(w));
+                        let (orig, repl) = if before_ok {
+                            (format!(" {w1} {raw_word} "), format!(", {w1} {candidate}, "))
+                        } else {
+                            (format!("{w1} {raw_word} "), format!("{w1} {candidate}, "))
+                        };
+                        let backspaces = orig.chars().count();
+                        self.last_undo = Some(UndoState {
+                            backspaces_to_undo: repl.chars().count(),
+                            restore_text: orig,
+                            restore_layout: switch_layout.map(|_| active_lang),
+                        });
+                        self.push_context(used_stem, new_ends_sentence, true, true);
+                        return Some(Correction {
+                            backspaces,
+                            replacement: repl,
+                            switch_layout,
+                            saved_keystrokes: 2,
+                        });
+                    }
+
+                    // 12г. Обращение по имени после приветствия: "привет саша" -> "привет, Саша"
+                    if is_greeting(l1) && is_person_name(&curr_lower) {
+                        let orig = format!("{w1} {raw_word} ");
+                        let repl = format!("{w1}, {candidate} ");
+                        let backspaces = orig.chars().count();
+                        self.last_undo = Some(UndoState {
+                            backspaces_to_undo: repl.chars().count(),
+                            restore_text: orig,
+                            restore_layout: switch_layout.map(|_| active_lang),
+                        });
+                        self.push_context(used_stem, new_ends_sentence, curr_has_punct, false);
+                        return Some(Correction {
+                            backspaces,
+                            replacement: repl,
+                            switch_layout,
+                            saved_keystrokes: 2,
+                        });
+                    }
+
+                    // 12д. "Да, я" / "Нет, не" в самом начале предложения
+                    if n_prev == 1
+                        && matches!(l1, "да" | "нет")
+                        && is_yes_no_follow(&curr_lower)
+                    {
+                        let orig = format!("{w1} {raw_word} ");
+                        let repl = format!("{w1}, {candidate} ");
+                        let backspaces = orig.chars().count();
+                        self.last_undo = Some(UndoState {
+                            backspaces_to_undo: repl.chars().count(),
+                            restore_text: orig,
+                            restore_layout: switch_layout.map(|_| active_lang),
+                        });
+                        self.push_context(used_stem, new_ends_sentence, curr_has_punct, false);
+                        return Some(Correction {
+                            backspaces,
+                            replacement: repl,
+                            switch_layout,
+                            saved_keystrokes: 2,
+                        });
+                    }
+                }
+
+                // 12е. Составные союзы и "предлог + который" (запятая ПЕРЕД первым словом)
+                if let (Some(w1), Some(l1), Some(l2)) = (p1, p1l.as_deref(), p2l.as_deref()) {
+                    let compound = is_compound_conj(l1, &curr_lower)
+                        || (is_preposition(l1) && is_kotory_form(&curr_lower));
+                    if compound && !is_comma_guard(l2) {
+                        let orig = format!(" {w1} {raw_word} ");
+                        let repl = format!(", {w1} {candidate} ");
+                        let backspaces = orig.chars().count();
+                        let saved = if switch_layout.is_some() {
+                            raw_word.chars().count() as u64 * 2 + 2
+                        } else {
+                            2
+                        };
+                        self.last_undo = Some(UndoState {
+                            backspaces_to_undo: repl.chars().count(),
+                            restore_text: orig,
+                            restore_layout: switch_layout.map(|_| active_lang),
+                        });
+                        self.push_context(used_stem, new_ends_sentence, curr_has_punct, false);
+                        return Some(Correction {
+                            backspaces,
+                            replacement: repl,
+                            switch_layout,
+                            saved_keystrokes: saved,
+                        });
+                    }
+                }
+
+                // 12ж. Одиночные союзы и относительные слова
+                if let Some(l1) = p1l.as_deref() {
+                    let is_conj = is_single_conj(&curr_lower, &cfg.mode);
+                    let prev_ok = !is_comma_guard(l1) && p1.map_or(false, |w| w.chars().all(|c| c.is_alphabetic()));
+                    if is_conj && prev_ok && !(l1 == "потому" && curr_lower == "что") {
+                        let orig = format!(" {raw_word} ");
+                        let repl = format!(", {candidate} ");
+                        let backspaces = orig.chars().count();
+                        let saved = if switch_layout.is_some() {
+                            raw_word.chars().count() as u64 * 2 + 2
+                        } else {
+                            2
+                        };
+                        self.last_undo = Some(UndoState {
+                            backspaces_to_undo: repl.chars().count(),
+                            restore_text: orig,
+                            restore_layout: switch_layout.map(|_| active_lang),
+                        });
+                        self.push_context(used_stem, new_ends_sentence, curr_has_punct, false);
+                        return Some(Correction {
+                            backspaces,
+                            replacement: repl,
+                            switch_layout,
+                            saved_keystrokes: saved,
+                        });
+                    }
+                }
+            }
+
+            // 12з. Одиночные вводные слова ("кстати", "например", "конечно", "пожалуйста"...)
+            if is_single_intro(&curr_lower) && !curr_has_punct {
+                let prev_is_neg = prev1_lower.as_deref() == Some("не");
+                if !prev_is_neg {
+                    let mid_sentence = !self.prev_words.is_empty() && !self.prev_word_ended_punct;
+                    let wrap_left = mid_sentence
+                        && prev1_lower.as_deref().map_or(false, |w| !is_comma_guard(w) && w != "ну" && w != "очень");
+                    let (orig, repl) = if wrap_left {
+                        (format!(" {raw_word} "), format!(", {candidate}, "))
+                    } else {
+                        (format!("{raw_word} "), format!("{candidate}, "))
+                    };
+                    let backspaces = orig.chars().count();
+                    self.last_undo = Some(UndoState {
+                        backspaces_to_undo: repl.chars().count(),
+                        restore_text: orig,
+                        restore_layout: switch_layout.map(|_| active_lang),
+                    });
+                    self.push_context(used_stem, new_ends_sentence, true, true);
+                    return Some(Correction {
+                        backspaces,
+                        replacement: repl,
+                        switch_layout,
+                        saved_keystrokes: 2,
+                    });
                 }
             }
         }
 
-        let new_ends_sentence = used_punct.contains('.')
-            || used_punct.contains('!')
-            || used_punct.contains('?');
-        let new_has_punct = !used_punct.is_empty();
-
-        self.advance_context(used_stem.clone(), new_ends_sentence, new_has_punct);
-
-        if candidate != raw_word || insert_comma_before || switch_layout.is_some() {
-            if insert_comma_before {
-                let orig = format!(" {raw_word} ");
-                let repl = format!(", {candidate} ");
-                let backspaces = orig.chars().count();
-                let saved = if switch_layout.is_some() {
-                    raw_word.chars().count() as u64 * 2 + 2
-                } else {
-                    2
-                };
-                self.last_undo = Some(UndoState {
-                    backspaces_to_undo: repl.chars().count(),
-                    restore_text: orig.clone(),
-                    restore_layout: switch_layout.map(|_| active_lang),
-                });
-                return Some(Correction {
-                    backspaces,
-                    replacement: repl,
-                    restore_text: orig,
-                    switch_layout,
-                    saved_keystrokes: saved,
-                });
-            }
-
-            if candidate != raw_word {
-                let orig = format!("{raw_word} ");
-                let repl = format!("{candidate} ");
-                let backspaces = orig.chars().count();
-                let saved = if switch_layout.is_some() {
-                    raw_word.chars().count() as u64 * 2
-                } else {
-                    2
-                };
-                self.last_undo = Some(UndoState {
-                    backspaces_to_undo: repl.chars().count(),
-                    restore_text: orig.clone(),
-                    restore_layout: switch_layout.map(|_| active_lang),
-                });
-                return Some(Correction {
-                    backspaces,
-                    replacement: repl,
-                    restore_text: orig,
-                    switch_layout,
-                    saved_keystrokes: saved,
-                });
-            }
+        // Обычная замена слова (если была)
+        self.push_context_multi(&used_stem, new_ends_sentence, curr_has_punct, false);
+        if candidate != raw_word {
+            let saved = if switch_layout.is_some() {
+                raw_word.chars().count() as u64 * 2
+            } else {
+                candidate.chars().count().abs_diff(raw_word.chars().count()) as u64 + 2
+            };
+            return self.make_word_corr(&raw_word, &candidate, switch_layout.map(|_| (switch_layout.unwrap(), active_lang)), saved);
         }
 
-        let _ = target_word;
         None
     }
 
-    fn advance_context(&mut self, word: String, ends_sentence: bool, ended_punct: bool) {
-        self.prev_word = Some(word);
+    fn make_word_corr(
+        &mut self,
+        raw_word: &str,
+        desired: &str,
+        layout_pair: Option<(LayoutLang, LayoutLang)>,
+        saved_hint: u64,
+    ) -> Option<Correction> {
+        let orig = format!("{raw_word} ");
+        let repl = format!("{desired} ");
+        let backspaces = orig.chars().count();
+        let saved = if saved_hint == 0 {
+            repl.chars().count().saturating_sub(backspaces) as u64 + 1
+        } else {
+            saved_hint
+        };
+        let (switch_layout, restore_layout) = match layout_pair {
+            Some((to, from)) => (Some(to), Some(from)),
+            None => (None, None),
+        };
+        self.last_undo = Some(UndoState {
+            backspaces_to_undo: repl.chars().count(),
+            restore_text: orig,
+            restore_layout,
+        });
+        Some(Correction {
+            backspaces,
+            replacement: repl,
+            switch_layout,
+            saved_keystrokes: saved,
+        })
+    }
+
+    fn push_context(&mut self, word: String, ends_sentence: bool, ended_punct: bool, auto_comma: bool) {
+        if ends_sentence {
+            self.prev_words.clear();
+        } else {
+            self.prev_words.push(word);
+            if self.prev_words.len() > 4 {
+                self.prev_words.remove(0);
+            }
+        }
         self.prev_word_ended_punct = ended_punct;
+        self.prev_trailing_comma_inserted = auto_comma;
+        self.sentence_start = ends_sentence;
+    }
+
+    fn push_context_multi(&mut self, phrase: &str, ends_sentence: bool, ended_punct: bool, auto_comma: bool) {
+        if ends_sentence {
+            self.prev_words.clear();
+        } else {
+            for part in phrase.split_whitespace() {
+                self.prev_words.push(part.to_string());
+            }
+            while self.prev_words.len() > 4 {
+                self.prev_words.remove(0);
+            }
+        }
+        self.prev_word_ended_punct = ended_punct;
+        self.prev_trailing_comma_inserted = auto_comma;
         self.sentence_start = ends_sentence;
     }
 }
@@ -374,16 +622,16 @@ pub fn char_for_vk(vk: u32, shifted: bool, caps: bool, lang: LayoutLang) -> Opti
                 const SH: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
                 if shifted { SH[idx] } else { NUM[idx] }
             }
-            0xBA => if shifted { ':' } else { ';' }, // VK_OEM_1
-            0xBB => if shifted { '+' } else { '=' }, // VK_OEM_PLUS
-            0xBC => if shifted { '<' } else { ',' }, // VK_OEM_COMMA
-            0xBD => if shifted { '_' } else { '-' }, // VK_OEM_MINUS
-            0xBE => if shifted { '>' } else { '.' }, // VK_OEM_PERIOD
-            0xBF => if shifted { '?' } else { '/' }, // VK_OEM_2
-            0xC0 => if shifted { '~' } else { '`' }, // VK_OEM_3
-            0xDB => if shifted { '{' } else { '[' }, // VK_OEM_4
-            0xDD => if shifted { '}' } else { ']' }, // VK_OEM_6
-            0xDE => if shifted { '"' } else { '\'' }, // VK_OEM_7
+            0xBA => if shifted { ':' } else { ';' },
+            0xBB => if shifted { '+' } else { '=' },
+            0xBC => if shifted { '<' } else { ',' },
+            0xBD => if shifted { '_' } else { '-' },
+            0xBE => if shifted { '>' } else { '.' },
+            0xBF => if shifted { '?' } else { '/' },
+            0xC0 => if shifted { '~' } else { '`' },
+            0xDB => if shifted { '{' } else { '[' },
+            0xDD => if shifted { '}' } else { ']' },
+            0xDE => if shifted { '"' } else { '\'' },
             _ => return None,
         },
         LayoutLang::Ru => match vk {
@@ -437,8 +685,27 @@ pub fn char_for_vk(vk: u32, shifted: bool, caps: bool, lang: LayoutLang) -> Opti
 
 fn split_trailing_punct(s: &str) -> (&str, &str) {
     let trimmed = s.trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'));
-    let split = trimmed.len();
-    (&s[..split], &s[split..])
+    (&s[..trimmed.len()], &s[trimmed.len()..])
+}
+
+fn is_cyrillic_only(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| {
+        let lc = c.to_lowercase().next().unwrap_or(c);
+        ('а'..='я').contains(&lc) || lc == 'ё'
+    })
+}
+
+fn is_all_caps_or_camel(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() >= 2 && chars.iter().all(|c| c.is_uppercase()) {
+        return true;
+    }
+    chars.iter().skip(1).any(|c| c.is_uppercase())
+}
+
+fn has_triple_char(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    chars.windows(3).any(|w| w[0] == w[1] && w[1] == w[2])
 }
 
 fn capitalize_first(s: &str) -> String {
@@ -450,13 +717,11 @@ fn capitalize_first(s: &str) -> String {
 }
 
 fn apply_case_hint(source: &str, target: &str) -> String {
-    let mut chars = source.chars();
-    if let Some(first) = chars.next() {
-        if first.is_uppercase() {
-            return capitalize_first(target);
-        }
+    if source.chars().next().map_or(false, |c| c.is_uppercase()) {
+        capitalize_first(target)
+    } else {
+        target.to_string()
     }
-    target.to_string()
 }
 
 fn fix_double_caps(word: &str) -> String {
@@ -482,7 +747,7 @@ fn fix_double_caps(word: &str) -> String {
 
 fn looks_like_url_or_code(word: &str) -> bool {
     let l = word.to_lowercase();
-    if l.contains("://")
+    l.contains("://")
         || l.contains('@')
         || l.contains('_')
         || l.contains('/')
@@ -501,24 +766,46 @@ fn looks_like_url_or_code(word: &str) -> bool {
         || l.ends_with(".py")
         || l.ends_with(".png")
         || l.ends_with(".mp4")
-    {
-        return true;
-    }
-    word.chars().any(|c| c.is_ascii_digit())
+        || word.chars().any(|c| c.is_ascii_digit())
 }
 
 fn has_en_vowel(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
+    s.chars().any(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
 }
 
-fn has_ru_vowel(s: &str) -> bool {
-    s.to_lowercase()
-        .chars()
-        .any(|c| matches!(c, 'а' | 'е' | 'ё' | 'и' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я'))
+fn has_un_english_pattern(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        let a = bytes[i];
+        let b = bytes[i + 1];
+        if a == b'q' && b != b'u' {
+            return true;
+        }
+        let pair = [a, b];
+        if matches!(
+            &pair,
+            b"hj" | b"bj" | b"kj" | b"lj" | b"vj" | b"gj" | b"dj" | b"fj" | b"zj" | b"yj"
+                | b"cj" | b"pj" | b"tj" | b"wj" | b"xj" | b"fh" | b"hf" | b"fd" | b"df"
+                | b"vf" | b"gt" | b"gk" | b"pf" | b"bp" | b"kp" | b"gp" | b"vp" | b"zf"
+                | b"zx" | b"xz" | b"vx" | b"xv" | b"bx" | b"cx" | b"dx" | b"fx" | b"gx"
+                | b"hx" | b"kx" | b"lx" | b"mx" | b"px" | b"qx" | b"rx" | b"sx" | b"tx"
+                | b"wx" | b"yx" | b"bq" | b"cq" | b"dq" | b"fq" | b"gq" | b"hq" | b"jq"
+                | b"kq" | b"lq" | b"mq" | b"nq" | b"pq" | b"qq" | b"rq" | b"sq" | b"tq"
+                | b"vq" | b"wq" | b"xq" | b"yq" | b"zq" | b"cv" | b"bv" | b"dv" | b"fv"
+                | b"gv" | b"hv" | b"jv" | b"kv" | b"mv" | b"pv" | b"qv" | b"wv" | b"yv"
+                | b"zv" | b"tk" | b"bk" | b"dk" | b"fk" | b"hk" | b"jk" | b"mk" | b"pk"
+                | b"vk" | b"wk" | b"xk" | b"zk" | b"bz" | b"cz" | b"dz" | b"fz" | b"gz"
+                | b"hz" | b"jz" | b"kz" | b"lz" | b"mz" | b"nz" | b"pz" | b"qz" | b"rz"
+                | b"sz" | b"tz" | b"vz" | b"wz" | b"yy" | b"jj" | b"vv" | b"ww" | b"xx"
+                | b"hh" | b"kk"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
-fn should_convert_layout(raw: &str, alt: &str, active: LayoutLang, mode: &str) -> bool {
+fn should_convert_layout(raw: &str, alt: &str, active: LayoutLang, mode: &str, dict: &Dict) -> bool {
     let raw_l = raw.to_lowercase();
     let alt_l = alt.to_lowercase();
     let len = raw.chars().count();
@@ -528,29 +815,34 @@ fn should_convert_layout(raw: &str, alt: &str, active: LayoutLang, mode: &str) -
 
     match active {
         LayoutLang::En => {
-            if is_known_english(&raw_l) {
+            if is_known_english(&raw_l) || is_all_caps_or_camel(raw) {
                 return false;
             }
             if is_known_mistyped_ru(&raw_l) {
                 return true;
             }
-            if mode == "careful" {
+            let alt_folded = fold_yo(&alt_l);
+            let Some((_, rank)) = dict.info(&alt_folded) else {
                 return false;
-            }
-            // Внутренние знаки препинания (б, ю, ж, э, х, ъ, ё) превращают слово в чистую кириллицу
-            if alt_l.chars().all(|c| ('а'..='я').contains(&c) || c == 'ё')
-                && raw_l.chars().any(|c| matches!(c, ',' | '.' | ';' | '\'' | '[' | ']' | '`'))
-                && has_ru_vowel(&alt_l)
+            };
+            // Знаки препинания внутри слова (б, ю, ж, э, х, ъ, ё) — явная кириллица
+            if raw_l.chars().any(|c| matches!(c, ',' | '.' | ';' | '\'' | '[' | ']' | '`'))
+                && is_cyrillic_only(&alt_l)
                 && len >= 3
             {
                 return true;
             }
-            // Нет английских гласных, но в русской раскладке есть гласные
-            if len >= 3
-                && raw_l.chars().all(|c| c.is_ascii_alphabetic())
-                && !has_en_vowel(&raw_l)
-                && has_ru_vowel(&alt_l)
-            {
+            if !raw_l.chars().all(|c| c.is_ascii_alphabetic()) {
+                return false;
+            }
+            if !has_en_vowel(&raw_l) && rank <= 100_000 {
+                return true;
+            }
+            if mode == "careful" {
+                return false;
+            }
+            let max_rank = if mode == "bold" { 55_000 } else { 20_000 };
+            if rank <= max_rank && has_un_english_pattern(&raw_l) {
                 return true;
             }
             if mode == "bold" && len >= 2 && matches!(raw_l.as_str(), "lf" | "lj" | "yf" | "pf" | "bp" | "jn" | "nt" | "nj" | "gj" | "cj") {
@@ -559,11 +851,11 @@ fn should_convert_layout(raw: &str, alt: &str, active: LayoutLang, mode: &str) -
             false
         }
         LayoutLang::Ru => {
-            if is_known_russian(&raw_l) {
+            let raw_folded = fold_yo(&raw_l);
+            if dict.info(&raw_folded).is_some() || is_protected_slang(&raw_l) {
                 return false;
             }
             if is_known_english(&alt_l) && alt_l.len() >= 2 {
-                // В режиме "careful" только длинные явные английские слова
                 return if mode == "careful" { alt_l.len() >= 4 } else { true };
             }
             false
@@ -581,10 +873,10 @@ fn is_known_mistyped_ru(s: &str) -> bool {
             | "crjkmrj" | "ytvyjuj" | "hf,jnftn" | "ghj,ktvf" | "gbitn" | "djn" | "bkb"
             | "ntktajy" | "lheu" | "xbnfnm" | "gbcfnm" | "kexibq" | "gjbcr" | "nfr" | "lfq"
             | "jlyf" | "jlyj" | "jyb" | "jyf" | "tuj" | "tcnm" | "yjvth" | "f,cjk.nyj"
-            | "gjxnb" | "cjdctv" | "njxysq" | "rjkjyrf" | "rjvgm.nth" | "rkfdbinf" | "rkfdbinfz"
-            | "dshf;tybt" | "xnjnj" | "rfrnj" | "ujhjl" | "dhtvz" | "lhjps" | "yjxm" | "ltym"
-            | "ghfdbkmyj" | "ytghfdbkmyj" | "pyf." | "levf." | "levftim" | "ecgt." | "pfcenm"
-            | "pf,sk" | "djpvj;yj" | "yflj" | "cegth" | "rheujv" | "rhenj" | "rfqa" | "yfqc"
+            | "gjxnb" | "cjdctv" | "njxysq" | "rjvgm.nth" | "rkfdbinf" | "dshf;tybt"
+            | "xnjnj" | "rfrnj" | "ujhjl" | "dhtvz" | "yjxm" | "ltym" | "ghfdbkmyj"
+            | "ytghfdbkmyj" | "pyf." | "levf." | "levftim" | "pf,sk" | "djpvj;yj" | "yflj"
+            | "cegth" | "rhenj" | "rfqa" | "yfqc" | ",kz" | ",kznm" | "ceyf" | "gbpltw"
     )
 }
 
@@ -614,25 +906,113 @@ fn is_known_english(s: &str) -> bool {
             | "mut" | "pub" | "use" | "for" | "the" | "and" | "but" | "not" | "you" | "all"
             | "can" | "had" | "her" | "was" | "one" | "our" | "out" | "day" | "get" | "has"
             | "him" | "his" | "how" | "man" | "new" | "now" | "old" | "see" | "two" | "way"
-            | "who" | "did" | "its" | "put" | "say" | "she" | "too" | "vpn" | "dns"
-            | "cpu" | "gpu" | "ram" | "ssd" | "hdd" | "usb" | "exe" | "zip" | "pdf" | "png"
-            | "jpg" | "mp3" | "mp4" | "wav" | "flac" | "txt" | "csv" | "xml" | "svg"
+            | "who" | "did" | "its" | "put" | "say" | "she" | "too" | "vpn" | "dns" | "cpu"
+            | "gpu" | "ram" | "ssd" | "hdd" | "usb" | "exe" | "zip" | "pdf" | "png" | "jpg"
+            | "mp3" | "mp4" | "wav" | "flac" | "txt" | "csv" | "xml" | "svg" | "minecraft"
+            | "server" | "stream" | "friend" | "python" | "video" | "music" | "screen"
     )
 }
 
-fn is_known_russian(s: &str) -> bool {
+fn is_protected_slang(s: &str) -> bool {
     matches!(
         s,
-        "да" | "нет" | "он" | "она" | "они" | "оно" | "мы" | "вы" | "ты" | "как" | "что" | "где"
-            | "кто" | "там" | "тут" | "все" | "всё" | "вот" | "еще" | "ещё" | "для" | "или"
-            | "под" | "над" | "при" | "без" | "про" | "так" | "уже" | "два" | "три" | "дом"
-            | "мир" | "сон" | "лес" | "год" | "раз" | "час" | "день" | "ночь" | "если" | "хотя"
-            | "тоже" | "было" | "есть" | "надо" | "будет" | "может" | "очень" | "просто"
-            | "только" | "когда" | "чтобы" | "потом" | "сейчас" | "привет" | "пока" | "спасибо"
-            | "норм" | "ладно" | "ладн" | "круто" | "кайф" | "найс" | "чел" | "бро" | "го"
-            | "ок" | "ну" | "не" | "ни" | "но" | "же" | "ли" | "бы" | "то" | "до" | "от" | "из"
-            | "за" | "на" | "по" | "со" | "ко" | "во"
+        "хз" | "збс" | "пздц" | "изи" | "лол" | "кек" | "рофл" | "имба" | "кринж" | "вайб"
+            | "чел" | "бро" | "го" | "ок" | "пон" | "поч" | "зач" | "скок" | "тож" | "ток"
+            | "крч" | "ща" | "щас" | "мб" | "спс" | "пж" | "пжл" | "плз" | "норм" | "ладн"
+            | "прив" | "дд" | "дв" | "ду" | "спкн" | "нр" | "см" | "обяз" | "тел" | "сек"
+            | "мин" | "инфо" | "тип" | "типа" | "ваще" | "че" | "чё" | "чет" | "чёт" | "чо"
+            | "лан" | "кайф" | "найс" | "бля" | "блять" | "блядь" | "нах" | "афк" | "нуб"
+            | "лут" | "баг" | "фикс" | "рейд" | "топ" | "краш" | "нету"
     )
+}
+
+fn lookup_context_typo(prev: Option<&str>, word: &str) -> Option<&'static str> {
+    if word == "посмтри" {
+        if let Some(p) = prev {
+            if matches!(
+                p,
+                "давай" | "давайте" | "мы" | "потом" | "завтра" | "вечером" | "там"
+                    | "позже" | "щас" | "ща" | "сейчас" | "скоро" | "еще" | "ещё" | "заодно"
+            ) {
+                return Some("посмотрим");
+            }
+        }
+        return Some("посмотри");
+    }
+    None
+}
+
+fn lookup_exact_ru_typo(s: &str) -> Option<&'static str> {
+    match s {
+        "блоя" | "блч" => Some("бля"),
+        "блоять" => Some("блять"),
+        "назуй" => Some("нахуй"),
+        "озуеть" => Some("охуеть"),
+        "пизлц" => Some("пиздец"),
+        "опетчатки" => Some("опечатки"),
+        "опетчатка" => Some("опечатка"),
+        "опетчаток" => Some("опечаток"),
+        "лутше" | "лучьше" => Some("лучше"),
+        "правельно" => Some("правильно"),
+        "запитую" => Some("запятую"),
+        "посмтри" => Some("посмотри"),
+        "пожалуста" | "пожалуйсто" => Some("пожалуйста"),
+        "извени" => Some("извини"),
+        "извените" => Some("извините"),
+        "есле" => Some("если"),
+        "кагда" => Some("когда"),
+        "патаму" => Some("потому"),
+        "превет" | "првиет" | "привеи" => Some("привет"),
+        "сдесь" => Some("здесь"),
+        "зделать" => Some("сделать"),
+        "зделал" => Some("сделал"),
+        "зделаю" => Some("сделаю"),
+        "зделаем" => Some("сделаем"),
+        "симпотичный" => Some("симпатичный"),
+        "хочиш" | "хочеш" => Some("хочешь"),
+        "можиш" | "можеш" => Some("можешь"),
+        "будиш" | "будеш" => Some("будешь"),
+        "знаеш" => Some("знаешь"),
+        "думаеш" => Some("думаешь"),
+        "понимаеш" => Some("понимаешь"),
+        "видиш" => Some("видишь"),
+        "слышиш" => Some("слышишь"),
+        "скажиш" => Some("скажешь"),
+        "посмотриш" => Some("посмотришь"),
+        "чето" => Some("чё-то"),
+        "както" => Some("как-то"),
+        "чтото" => Some("что-то"),
+        "ктото" => Some("кто-то"),
+        "гдето" => Some("где-то"),
+        "кудато" => Some("куда-то"),
+        "почемуто" => Some("почему-то"),
+        "какойто" => Some("какой-то"),
+        "какаято" => Some("какая-то"),
+        "какието" => Some("какие-то"),
+        "вобще" => Some("вообще"),
+        "вообщето" => Some("вообще-то"),
+        _ => None,
+    }
+}
+
+fn lookup_exact_ru_split(s: &str) -> Option<&'static str> {
+    match s {
+        "незнаю" => Some("не знаю"),
+        "немогу" => Some("не могу"),
+        "нехочу" => Some("не хочу"),
+        "небуду" => Some("не буду"),
+        "ненадо" => Some("не надо"),
+        "небыло" => Some("не было"),
+        "какдела" => Some("как дела"),
+        "потомучто" => Some("потому что"),
+        "такчто" => Some("так что"),
+        "таккак" => Some("так как"),
+        "какбудто" => Some("как будто"),
+        "вобщем" => Some("в общем"),
+        "всмысле" => Some("в смысле"),
+        "серавно" => Some("всё равно"),
+        _ => None,
+    }
 }
 
 fn lookup_builtin_shortcut(s: &str) -> Option<&'static str> {
@@ -649,7 +1029,6 @@ fn lookup_builtin_shortcut(s: &str) -> Option<&'static str> {
         "тп" => Some("тому подобное"),
         "др" => Some("день рождения"),
         "крч" => Some("короче"),
-        "вобще" => Some("вообще"),
         "скок" => Some("сколько"),
         "тож" => Some("тоже"),
         "ток" => Some("только"),
@@ -668,108 +1047,225 @@ fn lookup_builtin_shortcut(s: &str) -> Option<&'static str> {
         "сек" => Some("секунду"),
         "мин" => Some("минуту"),
         "инфо" => Some("информация"),
-        "всмысле" => Some("в смысле"),
         _ => None,
     }
+}
+
+fn fix_past_gender(pronoun: &str, verb: &str) -> Option<&'static str> {
+    match pronoun {
+        "он" => match verb {
+            "приехала" => Some("приехал"), "уехала" => Some("уехал"),
+            "сказала" => Some("сказал"), "сделала" => Some("сделал"),
+            "пошла" => Some("пошёл"), "пришла" => Some("пришёл"),
+            "ушла" => Some("ушёл"), "нашла" => Some("нашёл"),
+            "была" => Some("был"), "стала" => Some("стал"),
+            "смогла" => Some("смог"), "хотела" => Some("хотел"),
+            "думала" => Some("думал"), "знала" => Some("знал"),
+            "видела" => Some("видел"), "слышала" => Some("слышал"),
+            "взяла" => Some("взял"), "дала" => Some("дал"),
+            "написала" => Some("написал"), "прочитала" => Some("прочитал"),
+            "поняла" => Some("понял"), "решила" => Some("решил"),
+            "забыла" => Some("забыл"), "увидела" => Some("увидел"),
+            "получила" => Some("получил"), "открыла" => Some("открыл"),
+            "закрыла" => Some("закрыл"), "устала" => Some("устал"),
+            "уснула" => Some("уснул"), "вышла" => Some("вышел"),
+            "вошла" => Some("вошёл"), "зашла" => Some("зашёл"),
+            "ждала" => Some("ждал"), "жила" => Some("жил"),
+            "купила" => Some("купил"), "позвонила" => Some("позвонил"),
+            "ответила" => Some("ответил"), "спросила" => Some("спросил"),
+            "проспала" => Some("проспал"), "опоздала" => Some("опоздал"),
+            "успела" => Some("успел"), "поиграла" => Some("поиграл"),
+            "играла" => Some("играл"), "работала" => Some("работал"),
+            _ => None,
+        },
+        "она" => match verb {
+            "приехал" => Some("приехала"), "уехал" => Some("уехала"),
+            "сказал" => Some("сказала"), "сделал" => Some("сделала"),
+            "пошел" | "пошёл" => Some("пошла"), "пришел" | "пришёл" => Some("пришла"),
+            "ушел" | "ушёл" => Some("ушла"), "нашел" | "нашёл" => Some("нашла"),
+            "был" => Some("была"), "стал" => Some("стала"),
+            "смог" => Some("смогла"), "хотел" => Some("хотела"),
+            "думал" => Some("думала"), "знал" => Some("знала"),
+            "видел" => Some("видела"), "слышал" => Some("слышала"),
+            "взял" => Some("взяла"), "дал" => Some("дала"),
+            "написал" => Some("написала"), "прочитал" => Some("прочитала"),
+            "понял" => Some("поняла"), "решил" => Some("решила"),
+            "забыл" => Some("забыла"), "увидел" => Some("увидела"),
+            "получил" => Some("получила"), "открыл" => Some("открыла"),
+            "закрыл" => Some("закрыла"), "устал" => Some("устала"),
+            "уснул" => Some("уснула"), "вышел" => Some("вышла"),
+            "вошел" | "вошёл" => Some("вошла"), "зашел" | "зашёл" => Some("зашла"),
+            "ждал" => Some("ждала"), "жил" => Some("жила"),
+            "купил" => Some("купила"), "позвонил" => Some("позвонила"),
+            "ответил" => Some("ответила"), "спросил" => Some("спросила"),
+            "проспал" => Some("проспала"), "опоздал" => Some("опоздала"),
+            "успел" => Some("успела"), "поиграл" => Some("поиграла"),
+            "играл" => Some("играла"), "работал" => Some("работала"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_comma_guard(w: &str) -> bool {
+    matches!(
+        w,
+        "и" | "или" | "да" | "ни" | "а" | "но" | "не" | "же" | "ли" | "бы" | "ведь"
+            | "потому" | "так" | "того" | "тем" | "в" | "на" | "с" | "со" | "к" | "ко"
+            | "о" | "об" | "у" | "за" | "из" | "от" | "по" | "до" | "при" | "про" | "для" | "без"
+    )
+}
+
+fn is_preposition(w: &str) -> bool {
+    matches!(
+        w,
+        "в" | "с" | "со" | "к" | "ко" | "о" | "об" | "обо" | "у" | "за" | "из" | "от"
+            | "по" | "до" | "на" | "про" | "при" | "для" | "без" | "над" | "под"
+            | "между" | "перед" | "через"
+    )
+}
+
+fn is_kotory_form(w: &str) -> bool {
+    matches!(
+        w,
+        "который" | "которая" | "которое" | "которые" | "которого" | "которой"
+            | "которым" | "которых" | "которую" | "которыми" | "котором"
+    )
+}
+
+fn is_single_conj(w: &str, mode: &str) -> bool {
+    let base = matches!(
+        w,
+        "но" | "а" | "что" | "чтобы" | "чтоб" | "если" | "хотя" | "хоть" | "однако"
+            | "причем" | "причём" | "притом" | "зато" | "ведь" | "словно" | "будто"
+            | "поскольку" | "ибо" | "поэтому"
+    ) || is_kotory_form(w);
+    if base {
+        return true;
+    }
+    mode != "careful"
+        && matches!(w, "когда" | "где" | "куда" | "откуда" | "почему" | "зачем" | "отчего")
+}
+
+fn is_compound_conj(w1: &str, w2: &str) -> bool {
+    matches!(
+        (w1, w2),
+        ("потому", "что") | ("так", "как") | ("так", "что") | ("как", "будто")
+            | ("потому", "как") | ("раз", "уж") | ("несмотря", "на") | ("оттого", "что")
+            | ("прежде", "чем") | ("лишь", "бы") | ("только", "бы") | ("даже", "если")
+            | ("как", "только") | ("пока", "не")
+    )
+}
+
+fn is_single_intro(w: &str) -> bool {
+    matches!(
+        w,
+        "кстати" | "например" | "конечно" | "наверное" | "пожалуй" | "пожалуйста"
+            | "во-первых" | "во-вторых" | "в-третьих" | "впрочем" | "видимо"
+            | "очевидно" | "по-моему" | "безусловно" | "следовательно"
+    )
+}
+
+fn is_two_word_intro(w1: &str, w2: &str) -> bool {
+    matches!(
+        (w1, w2),
+        ("к", "сожалению") | ("к", "счастью") | ("честно", "говоря") | ("короче", "говоря")
+            | ("кроме", "того") | ("более", "того") | ("прежде", "всего")
+            | ("между", "прочим") | ("таким", "образом") | ("как", "правило")
+            | ("как", "минимум") | ("как", "максимум")
+    )
+}
+
+fn is_three_word_intro(w2: &str, w1: &str, curr: &str) -> bool {
+    matches!(
+        (w2, w1, curr),
+        ("на", "самом", "деле") | ("по", "крайней", "мере") | ("в", "любом", "случае")
+    )
+}
+
+fn is_greeting(w: &str) -> bool {
+    matches!(
+        w,
+        "привет" | "прив" | "хай" | "здарова" | "здорово" | "здравствуй" | "здравствуйте"
+            | "пока" | "спасибо" | "благодарю" | "извини" | "извините" | "прости"
+            | "простите" | "погоди" | "подожди" | "слушай" | "смотри"
+    )
+}
+
+fn is_yes_no_follow(w: &str) -> bool {
+    matches!(
+        w,
+        "я" | "ты" | "он" | "она" | "мы" | "вы" | "они" | "это" | "все" | "всё" | "не"
+            | "конечно" | "правда" | "просто" | "уже" | "точно" | "может" | "наверное"
+            | "вообще" | "ладно"
+    )
 }
 
 fn lookup_yo(s: &str) -> Option<&'static str> {
     match s {
-        "еще" => Some("ещё"),
-        "зеленый" => Some("зелёный"),
-        "черный" => Some("чёрный"),
-        "желтый" => Some("жёлтый"),
-        "теплый" => Some("тёплый"),
-        "легкий" => Some("лёгкий"),
-        "твердый" => Some("твёрдый"),
-        "темный" => Some("тёмный"),
-        "тяжелый" => Some("тяжёлый"),
-        "дешевый" => Some("дешёвый"),
-        "прием" => Some("приём"),
-        "объем" => Some("объём"),
-        "подъем" => Some("подъём"),
-        "съем" => Some("съём"),
-        "съемка" => Some("съёмка"),
-        "идет" => Some("идёт"),
-        "ждет" => Some("ждёт"),
-        "поет" => Some("поёт"),
-        "дает" => Some("даёт"),
-        "встает" => Some("встаёт"),
-        "пьет" => Some("пьёт"),
-        "бьет" => Some("бьёт"),
-        "льет" => Some("льёт"),
-        "шьет" => Some("шьёт"),
-        "живет" => Some("живёт"),
-        "берет" => Some("берёт"),
-        "ведет" => Some("ведёт"),
-        "зовет" => Some("зовёт"),
-        "несет" => Some("несёт"),
-        "везет" => Some("везёт"),
-        "течет" => Some("течёт"),
-        "печет" => Some("печёт"),
-        "ребенок" => Some("ребёнок"),
-        "котенок" => Some("котёнок"),
-        "елка" => Some("ёлка"),
-        "еж" => Some("ёж"),
-        "мед" => Some("мёд"),
-        "лед" => Some("лёд"),
-        "пес" => Some("пёс"),
-        "счет" => Some("счёт"),
-        "расчет" => Some("расчёт"),
-        "отчет" => Some("отчёт"),
-        "почет" => Some("почёт"),
-        "полет" => Some("полёт"),
-        "перелет" => Some("перелёт"),
-        "самолет" => Some("самолёт"),
-        "вертолет" => Some("вертолёт"),
-        "пришел" => Some("пришёл"),
-        "ушел" => Some("ушёл"),
-        "пошел" => Some("пошёл"),
-        "нашел" => Some("нашёл"),
-        "зашел" => Some("зашёл"),
-        "вдвоем" => Some("вдвоём"),
-        "втроем" => Some("втроём"),
-        "свое" => Some("своё"),
-        "мое" => Some("моё"),
-        "твое" => Some("твоё"),
-        "ее" => Some("её"),
-        "серьезный" => Some("серьёзный"),
-        "серьезно" => Some("серьёзно"),
-        "надежный" => Some("надёжный"),
-        "актер" => Some("актёр"),
-        "шофер" => Some("шофёр"),
-        "костер" => Some("костёр"),
-        "ковер" => Some("ковёр"),
-        "орел" => Some("орёл"),
-        "осел" => Some("осёл"),
-        "козел" => Some("козёл"),
-        "перекресток" => Some("перекрёсток"),
-        "вперед" => Some("вперёд"),
-        "учеба" => Some("учёба"),
-        "ученый" => Some("учёный"),
-        "прическа" => Some("причёска"),
-        "прическу" => Some("причёску"),
-        "щека" => Some("щёка"),
-        "щетка" => Some("щётка"),
-        "звезды" => Some("звёзды"),
-        "слезы" => Some("слёзы"),
-        "колеса" => Some("колёса"),
-        "ведра" => Some("вёдра"),
-        "зерна" => Some("зёрна"),
-        "озера" => Some("озёра"),
-        "бревна" => Some("брёвна"),
+        "еще" => Some("ещё"), "зеленый" => Some("зелёный"), "черный" => Some("чёрный"),
+        "желтый" => Some("жёлтый"), "теплый" => Some("тёплый"), "легкий" => Some("лёгкий"),
+        "твердый" => Some("твёрдый"), "темный" => Some("тёмный"), "тяжелый" => Some("тяжёлый"),
+        "дешевый" => Some("дешёвый"), "прием" => Some("приём"), "объем" => Some("объём"),
+        "подъем" => Some("подъём"), "съем" => Some("съём"), "съемка" => Some("съёмка"),
+        "идет" => Some("идёт"), "ждет" => Some("ждёт"), "поет" => Some("поёт"),
+        "дает" => Some("даёт"), "встает" => Some("встаёт"), "пьет" => Some("пьёт"),
+        "бьет" => Some("бьёт"), "льет" => Some("льёт"), "шьет" => Some("шьёт"),
+        "живет" => Some("живёт"), "берет" => Some("берёт"), "ведет" => Some("ведёт"),
+        "зовет" => Some("зовёт"), "несет" => Some("несёт"), "везет" => Some("везёт"),
+        "течет" => Some("течёт"), "печет" => Some("печёт"), "ребенок" => Some("ребёнок"),
+        "котенок" => Some("котёнок"), "елка" => Some("ёлка"), "еж" => Some("ёж"),
+        "мед" => Some("мёд"), "лед" => Some("лёд"), "пес" => Some("пёс"),
+        "счет" => Some("счёт"), "расчет" => Some("расчёт"), "отчет" => Some("отчёт"),
+        "почет" => Some("почёт"), "полет" => Some("полёт"), "перелет" => Some("перелёт"),
+        "самолет" => Some("самолёт"), "вертолет" => Some("вертолёт"), "пришел" => Some("пришёл"),
+        "ушел" => Some("ушёл"), "пошел" => Some("пошёл"), "нашел" => Some("нашёл"),
+        "зашел" => Some("зашёл"), "вдвоем" => Some("вдвоём"), "втроем" => Some("втроём"),
+        "свое" => Some("своё"), "мое" => Some("моё"), "твое" => Some("твоё"),
+        "ее" => Some("её"), "серьезный" => Some("серьёзный"), "серьезно" => Some("серьёзно"),
+        "надежный" => Some("надёжный"), "актер" => Some("актёр"), "шофер" => Some("шофёр"),
+        "костер" => Some("костёр"), "ковер" => Some("ковёр"), "орел" => Some("орёл"),
+        "осел" => Some("осёл"), "козел" => Some("козёл"), "перекресток" => Some("перекрёсток"),
+        "вперед" => Some("вперёд"), "учеба" => Some("учёба"), "ученый" => Some("учёный"),
+        "прическа" => Some("причёска"), "прическу" => Some("причёску"), "щека" => Some("щёка"),
+        "щетка" => Some("щётка"), "слезы" => Some("слёзы"), "заебись" => Some("заебись"),
+        "черт" => Some("чёрт"), "жесткий" => Some("жёсткий"), "жестко" => Some("жёстко"),
+        "почем" => Some("почём"), "причем" => Some("причём"), "намек" => Some("намёк"),
+        "упрек" => Some("упрёк"), "тренажер" => Some("тренажёр"), "режиссер" => Some("режиссёр"),
+        "долбоеб" => Some("долбоёб"), "уебан" => Some("уебан"), "уебок" => Some("уёбок"),
         _ => None,
     }
 }
 
-fn is_name_or_city(s: &str) -> bool {
+fn is_person_name(s: &str) -> bool {
     matches!(
         s,
         "саша" | "маша" | "даша" | "паша" | "вася" | "петя" | "коля" | "дима" | "ваня" | "аня"
-            | "катя" | "лена" | "оля" | "юля" | "алексей" | "максим" | "никита" | "артем"
-            | "артём" | "игорь" | "иван" | "сергей" | "михаил" | "дмитрий" | "россия"
-            | "москва" | "москве" | "москву" | "питер" | "петербург" | "новосибирск"
-            | "екатеринбург" | "казань" | "красноярск" | "самара" | "ростов" | "воронеж"
-            | "краснодар" | "сочи" | "уфа" | "пермь" | "омск" | "томск" | "владивосток"
+            | "катя" | "лена" | "оля" | "юля" | "настя" | "вика" | "таня" | "света" | "алина"
+            | "алиса" | "кристина" | "полина" | "софия" | "марина" | "ирина" | "елена" | "ольга"
+            | "наталья" | "анна" | "мария" | "екатерина" | "виктория" | "ксения" | "дарья"
+            | "александр" | "алексей" | "андрей" | "артем" | "артём" | "антон" | "борис"
+            | "вадим" | "валентин" | "валерий" | "василий" | "виктор" | "владимир" | "владислав"
+            | "вячеслав" | "геннадий" | "георгий" | "глеб" | "григорий" | "даниил" | "данил"
+            | "даня" | "денис" | "дмитрий" | "евгений" | "егор" | "иван" | "игорь" | "илья"
+            | "кирилл" | "константин" | "леонид" | "максим" | "марк" | "матвей" | "михаил"
+            | "никита" | "николай" | "олег" | "павел" | "петр" | "пётр" | "роман" | "руслан"
+            | "семен" | "семён" | "сергей" | "станислав" | "степан" | "тимофей" | "тимур"
+            | "федор" | "фёдор" | "юрий" | "ярослав" | "жека" | "женя" | "вова" | "костя"
+            | "степа" | "стёпа" | "толя" | "серега" | "серёга" | "леха" | "лёха" | "леша"
+            | "лёша" | "антоха" | "рома" | "влад" | "ден" | "киря" | "лёня"
     )
+}
+
+fn is_name_or_city(s: &str) -> bool {
+    is_person_name(s)
+        || matches!(
+            s,
+            "россия" | "москва" | "москве" | "москву" | "питер" | "петербург" | "новосибирск"
+                | "екатеринбург" | "казань" | "красноярск" | "самара" | "ростов" | "воронеж"
+                | "краснодар" | "сочи" | "уфа" | "пермь" | "омск" | "томск" | "владивосток"
+                | "иркутск" | "хабаровск" | "челябинск" | "тюмень" | "саратов" | "волгоград"
+                | "барнаул" | "кемерово" | "ярославль" | "братск" | "тула" | "калининград"
+                | "мурманск" | "новокузнецк" | "минск" | "алматы" | "астана"
+        )
 }
