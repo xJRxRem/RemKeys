@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: "lts/*"
 
-      - name: Setup Python for icon generation
+      - name: Setup Python for icon and dictionary generation
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -45,6 +45,9 @@ jobs:
         run: |
           python scripts/make_icon.py
           tauri icon app-icon.png
+
+      - name: Download Russian dictionary
+        run: python scripts/fetch_dicts.py
 
       - name: Build RemKeys (NSIS installer)
         run: tauri build --bundles nsis
