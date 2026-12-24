@@ -60,6 +60,7 @@ mod win {
 
     use super::WINDOW_VISIBLE;
     use crate::config::{save_stats, AppConfig, AppStats};
+    use crate::dict::Dict;
     use crate::engine::{LayoutLang, TextEngine};
 
     const REMKEYS_EXTRA_INFO: usize = 0x5245_4D4B;
@@ -85,14 +86,16 @@ mod win {
         let (tx, rx) = mpsc::channel::<RawKeyEvent>();
         let _ = HOOK_TX.set(tx);
 
-        // Рабочий поток (никакой тяжёлой логики и SendInput внутри самого хука!)
+        // Рабочий поток (загрузка словарей происходит здесь, окно открывается мгновенно)
         thread::spawn(move || {
+            let dict = Dict::load();
             let mut engine = TextEngine::default();
             let mut shift_down = false;
             let mut shift_interrupted = false;
             let mut last_shift_tap: Option<Instant> = None;
             let mut last_ru_hkl: Option<usize> = None;
             let mut last_en_hkl: Option<usize> = None;
+            let mut last_hwnd: usize = 0;
 
             for ev in rx {
                 let is_shift = ev.vk == VK_SHIFT as u32
@@ -149,6 +152,13 @@ mod win {
                 }
                 last_shift_tap = None;
 
+                // Смена активного окна сбрасывает контекст слов, чтобы запятые не утекали между чатами
+                let fg_hwnd = unsafe { GetForegroundWindow() } as usize;
+                if fg_hwnd != last_hwnd {
+                    last_hwnd = fg_hwnd;
+                    engine.reset_context();
+                }
+
                 let cfg_snapshot = match config.lock() {
                     Ok(c) => c.clone(),
                     Err(_) => continue,
@@ -158,19 +168,16 @@ mod win {
                     continue;
                 }
 
-                // Проверка активного процесса и полноэкранного режима
                 if !should_process_foreground(&cfg_snapshot) {
                     engine.reset_context();
                     continue;
                 }
 
-                // Комбинации с Ctrl / Alt / Win
                 if ev.ctrl_or_alt_or_win {
                     engine.reset_context();
                     continue;
                 }
 
-                // Навигация и Enter/Tab сбрасывают буфер, чтобы не стереть лишнее
                 if ev.vk == VK_RETURN as u32
                     || ev.vk == VK_TAB as u32
                     || ev.vk == VK_ESCAPE as u32
@@ -193,7 +200,6 @@ mod win {
                     continue;
                 }
 
-                // Определяем текущую раскладку активного окна
                 let (active_lang, raw_hkl) = active_keyboard_layout();
                 match active_lang {
                     LayoutLang::Ru => last_ru_hkl = raw_hkl,
@@ -201,7 +207,7 @@ mod win {
                 }
 
                 if ev.vk == VK_SPACE as u32 {
-                    if let Some(corr) = engine.on_space(active_lang, &cfg_snapshot) {
+                    if let Some(corr) = engine.on_space(active_lang, &cfg_snapshot, &dict) {
                         thread::sleep(Duration::from_millis(10));
                         send_backspaces(corr.backspaces);
                         if !corr.replacement.is_empty() {
@@ -347,116 +353,4 @@ mod win {
         }
     }
 
-    fn should_process_foreground(cfg: &AppConfig) -> bool {
-        // 1. Полноэкранный режим (эксклюзивные D3D игры не трогаем)
-        unsafe {
-            let mut state: i32 = 0;
-            if SHQueryUserNotificationState(&mut state) == 0 {
-                if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                    return false;
-                }
-                if state == QUNS_BUSY_VAL && !cfg.work_in_fullscreen {
-                    return false;
-                }
-            }
-        }
-
-        // 2. Список процессов
-        if let Some(exe) = foreground_process_name() {
-            // Само окно RemKeys не трогаем (внутри формы настроек удобно печатать)
-            if exe == "remkeys.exe" {
-                return false;
-            }
-            for rule in &cfg.programs {
-                if !rule.enabled && exe == rule.exe.to_lowercase() {
-                    return false;
-                }
-            }
-        }
-
-        true
-    }
-
-    fn send_backspaces(count: usize) {
-        if count == 0 {
-            return;
-        }
-        let mut inputs = Vec::with_capacity(count * 2);
-        for _ in 0..count {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_BACK,
-                        wScan: 0,
-                        dwFlags: 0,
-                        time: 0,
-                        dwExtraInfo: REMKEYS_EXTRA_INFO,
-                    },
-                },
-            });
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_BACK,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: REMKEYS_EXTRA_INFO,
-                    },
-                },
-            });
-        }
-        unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            );
-        }
-    }
-
-    fn send_unicode(text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut inputs = Vec::with_capacity(text.len() * 2);
-        for ch in text.chars() {
-            let mut buf = [0u16; 2];
-            for &mut unit in ch.encode_utf16(&mut buf) {
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: 0,
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            time: 0,
-                            dwExtraInfo: REMKEYS_EXTRA_INFO,
-                        },
-                    },
-                });
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: 0,
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: REMKEYS_EXTRA_INFO,
-                        },
-                    },
-                });
-            }
-        }
-        unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            );
-        }
-    }
-}
+    fn should_process_foreground(cfg: &AppConfig) ->
