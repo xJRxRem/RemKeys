@@ -86,7 +86,7 @@ mod win {
         let (tx, rx) = mpsc::channel::<RawKeyEvent>();
         let _ = HOOK_TX.set(tx);
 
-        // Рабочий поток (загрузка словарей происходит здесь, окно открывается мгновенно)
+        // Рабочий поток: словарь грузится здесь, поэтому окно открывается сразу
         thread::spawn(move || {
             let dict = Dict::load();
             let mut engine = TextEngine::default();
@@ -146,13 +146,12 @@ mod win {
                     continue;
                 }
 
-                // Любая другая клавиша сбрасывает двойной Shift
                 if shift_down {
                     shift_interrupted = true;
                 }
                 last_shift_tap = None;
 
-                // Смена активного окна сбрасывает контекст слов, чтобы запятые не утекали между чатами
+                // Смена окна сбрасывает контекст, чтобы запятые не утекали между чатами
                 let fg_hwnd = unsafe { GetForegroundWindow() } as usize;
                 if fg_hwnd != last_hwnd {
                     last_hwnd = fg_hwnd;
@@ -163,17 +162,7 @@ mod win {
                     Ok(c) => c.clone(),
                     Err(_) => continue,
                 };
-                if cfg_snapshot.paused {
-                    engine.reset_context();
-                    continue;
-                }
-
-                if !should_process_foreground(&cfg_snapshot) {
-                    engine.reset_context();
-                    continue;
-                }
-
-                if ev.ctrl_or_alt_or_win {
+                if cfg_snapshot.paused || !should_process_foreground(&cfg_snapshot) || ev.ctrl_or_alt_or_win {
                     engine.reset_context();
                     continue;
                 }
@@ -353,4 +342,113 @@ mod win {
         }
     }
 
-    fn should_process_foreground(cfg: &AppConfig) ->
+    fn should_process_foreground(cfg: &AppConfig) -> bool {
+        unsafe {
+            let mut state: i32 = 0;
+            if SHQueryUserNotificationState(&mut state) == 0 {
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                    return false;
+                }
+                if state == QUNS_BUSY_VAL && !cfg.work_in_fullscreen {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(exe) = foreground_process_name() {
+            if exe == "remkeys.exe" {
+                return false;
+            }
+            for rule in &cfg.programs {
+                if !rule.enabled && exe == rule.exe.to_lowercase() {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    fn send_backspaces(count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut inputs = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_BACK,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: REMKEYS_EXTRA_INFO,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_BACK,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: REMKEYS_EXTRA_INFO,
+                    },
+                },
+            });
+        }
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
+    fn send_unicode(text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut inputs = Vec::with_capacity(text.len() * 2);
+        for ch in text.chars() {
+            let mut buf = [0u16; 2];
+            for &mut unit in ch.encode_utf16(&mut buf) {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: REMKEYS_EXTRA_INFO,
+                        },
+                    },
+                });
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: REMKEYS_EXTRA_INFO,
+                        },
+                    },
+                });
+            }
+        }
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+}
