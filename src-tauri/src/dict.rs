@@ -1,10 +1,6 @@
 use std::collections::HashMap;
 
-use crate::engine::LayoutLang;
-
 const RU_RAW: &str = include_str!("../data/ru_dict.txt");
-const EN_RAW: &str = include_str!("../data/en_dict.txt");
-
 const PREFIX_LEN: usize = 7;
 
 #[inline]
@@ -30,50 +26,6 @@ pub fn fold_yo(s: &str) -> String {
 }
 
 pub struct Dict {
-    ru: LangDict,
-    en: LangDict,
-}
-
-impl Dict {
-    pub fn load() -> Self {
-        Self {
-            ru: LangDict::from_raw(RU_RAW, true),
-            en: LangDict::from_raw(EN_RAW, false),
-        }
-    }
-
-    fn get(&self, lang: LayoutLang) -> &LangDict {
-        match lang {
-            LayoutLang::Ru => &self.ru,
-            LayoutLang::En => &self.en,
-        }
-    }
-
-    pub fn info(&self, word_lower: &str, lang: LayoutLang) -> Option<(u64, usize)> {
-        self.get(lang).info(word_lower)
-    }
-
-    pub fn suggest(
-        &self,
-        input_lower: &str,
-        lang: LayoutLang,
-        max_dist: usize,
-        max_rank: usize,
-    ) -> Option<(String, usize, u64)> {
-        self.get(lang).suggest(input_lower, max_dist, max_rank)
-    }
-
-    pub fn segment(
-        &self,
-        input_lower: &str,
-        lang: LayoutLang,
-        max_rank_long: usize,
-    ) -> Option<String> {
-        self.get(lang).segment(input_lower, max_rank_long)
-    }
-}
-
-struct LangDict {
     words: Vec<String>,
     freqs: Vec<u64>,
     index: HashMap<String, u32>,
@@ -81,15 +33,15 @@ struct LangDict {
     total_freq: u64,
 }
 
-impl LangDict {
-    fn from_raw(raw: &str, fold_cyrillic_yo: bool) -> Self {
-        let mut words = Vec::with_capacity(50_000);
-        let mut freqs = Vec::with_capacity(50_000);
-        let mut index = HashMap::with_capacity(50_000);
-        let mut deletes: HashMap<u64, Vec<u32>> = HashMap::with_capacity(220_000);
+impl Dict {
+    pub fn load() -> Self {
+        let mut words = Vec::with_capacity(150_000);
+        let mut freqs = Vec::with_capacity(150_000);
+        let mut index = HashMap::with_capacity(150_000);
+        let mut deletes: HashMap<u64, Vec<u32>> = HashMap::with_capacity(520_000);
         let mut total_freq: u64 = 0;
 
-        for line in raw.lines() {
+        for line in RU_RAW.lines() {
             let mut it = line.split_whitespace();
             let Some(w_raw) = it.next() else { continue };
             let Some(f_raw) = it.next() else { continue };
@@ -97,11 +49,7 @@ impl LangDict {
             if freq == 0 {
                 continue;
             }
-            let word = if fold_cyrillic_yo {
-                fold_yo(w_raw)
-            } else {
-                w_raw.to_string()
-            };
+            let word = fold_yo(w_raw);
             if index.contains_key(&word) {
                 continue;
             }
@@ -118,14 +66,13 @@ impl LangDict {
                 let p_len = char_len.min(PREFIX_LEN);
                 let prefix = &chars[..p_len];
 
-                // Хэш самого префикса (ловит опечатки и вставки после PREFIX_LEN)
                 let ph = hash_chars(prefix);
                 let p_bucket = deletes.entry(ph).or_default();
                 if p_bucket.last().copied() != Some(id) {
                     p_bucket.push(id);
                 }
 
-                // Удаления расстояния 1
+                // Удаления расстояния 1 (ловит лишние буквы, пропуски, замены, перестановки)
                 let mut tmp: Vec<char> = Vec::with_capacity(p_len);
                 for i in 0..p_len {
                     tmp.clear();
@@ -138,8 +85,8 @@ impl LangDict {
                     }
                 }
 
-                // Удаления расстояния 2 только для длинных частых слов (экономия RAM)
-                if char_len >= 5 && id < 25_000 {
+                // Удаления расстояния 2 только для частых длинных слов (экономит RAM)
+                if char_len >= 5 && id < 20_000 {
                     let mut tmp2: Vec<char> = Vec::with_capacity(p_len);
                     for i in 0..p_len {
                         for j in (i + 1)..p_len {
@@ -169,12 +116,12 @@ impl LangDict {
         }
     }
 
-    fn info(&self, word_lower: &str) -> Option<(u64, usize)> {
+    pub fn info(&self, word_lower: &str) -> Option<(u64, usize)> {
         let &id = self.index.get(word_lower)?;
         Some((self.freqs[id as usize], id as usize + 1))
     }
 
-    fn suggest(
+    pub fn suggest(
         &self,
         input_lower: &str,
         max_dist: usize,
@@ -214,8 +161,9 @@ impl LangDict {
             }
         }
 
-        let mut best: Option<(usize, bool, u64, u32)> = None;
-        let mut seen: Vec<u32> = Vec::with_capacity(64);
+        // best: (weighted_score, raw_dist, freq, id)
+        let mut best: Option<(f32, usize, u64, u32)> = None;
+        let mut seen: Vec<u32> = Vec::with_capacity(96);
 
         for h in queries {
             if let Some(bucket) = self.deletes.get(&h) {
@@ -234,7 +182,7 @@ impl LangDict {
             }
         }
 
-        // Лишняя буква в любой позиции слова
+        // Лишняя буква в любой позиции слова (даже после PREFIX_LEN)
         for i in 0..in_len {
             let mut del = String::with_capacity(input_lower.len());
             for (k, &ch) in in_chars.iter().enumerate() {
@@ -256,7 +204,7 @@ impl LangDict {
             }
         }
 
-        // Перестановка соседних букв в любой позиции (включая границу PREFIX_LEN)
+        // Перестановка соседних букв в любой позиции
         for i in 0..in_len.saturating_sub(1) {
             if in_chars[i] != in_chars[i + 1] {
                 let mut sw = String::with_capacity(input_lower.len());
@@ -284,10 +232,10 @@ impl LangDict {
             }
         }
 
-        best.map(|(d, _, freq, id)| (self.words[id as usize].clone(), d, freq))
+        best.map(|(_, d, freq, id)| (self.words[id as usize].clone(), d, freq))
     }
 
-    fn segment(&self, input_lower: &str, max_rank_long: usize) -> Option<String> {
+    pub fn segment(&self, input_lower: &str, max_rank_long: usize) -> Option<String> {
         let chars: Vec<char> = input_lower.chars().collect();
         let n = chars.len();
         if n < 5 || n > 40 {
@@ -306,10 +254,7 @@ impl LangDict {
                 let Some((prev_score, _, prev_parts)) = dp[start] else {
                     continue;
                 };
-                if prev_parts >= max_parts {
-                    continue;
-                }
-                if start == 0 && i == n {
+                if prev_parts >= max_parts || (start == 0 && i == n) {
                     continue;
                 }
 
@@ -319,9 +264,9 @@ impl LangDict {
                 };
 
                 let allowed = match wlen {
-                    1 => rank <= 800,
+                    1 => rank <= 600,
                     2 => rank <= 1_800,
-                    3 => rank <= (max_rank_long / 2).max(4_000),
+                    3 => rank <= (max_rank_long / 2).max(5_000),
                     _ => rank <= max_rank_long,
                 };
                 if !allowed {
@@ -329,7 +274,7 @@ impl LangDict {
                 }
 
                 let penalty = if wlen == 1 {
-                    -1.35
+                    -1.4
                 } else if wlen == 2 {
                     -0.55
                 } else {
@@ -348,10 +293,7 @@ impl LangDict {
         }
 
         let (_, _, parts_count) = dp[n]?;
-        if parts_count < 2 {
-            return None;
-        }
-        if (n as f64) / (parts_count as f64) < 2.5 {
+        if parts_count < 2 || (n as f64) / (parts_count as f64) < 2.5 {
             return None;
         }
 
@@ -361,8 +303,7 @@ impl LangDict {
             let Some((_, prev, _)) = dp[cur] else {
                 return None;
             };
-            let s: String = chars[prev..cur].iter().collect();
-            parts.push(s);
+            parts.push(chars[prev..cur].iter().collect::<String>());
             cur = prev;
         }
         parts.reverse();
@@ -378,43 +319,132 @@ fn eval_candidate(
     max_dist: usize,
     max_rank: usize,
     seen: &mut Vec<u32>,
-    best: &mut Option<(usize, bool, u64, u32)>,
+    best: &mut Option<(f32, usize, u64, u32)>,
     id: u32,
 ) {
-    if (id as usize) >= max_rank {
-        return;
-    }
-    if seen.contains(&id) {
+    if (id as usize) >= max_rank || seen.contains(&id) {
         return;
     }
     seen.push(id);
 
     let cand_chars: Vec<char> = words[id as usize].chars().collect();
-    if cand_chars.len() < 2 {
-        return;
-    }
-    if in_chars.len().abs_diff(cand_chars.len()) > max_dist {
+    if cand_chars.len() < 2 || in_chars.len().abs_diff(cand_chars.len()) > max_dist {
         return;
     }
 
-    if let Some(d) = damerau_levenshtein_osa(in_chars, &cand_chars, max_dist) {
-        if d == 0 {
-            return;
-        }
-        let freq = freqs[id as usize];
-        let same_first = cand_chars[0] == in_chars[0];
-        let replace = match *best {
-            None => true,
-            Some((bd, b_first, bf, _)) => {
-                d < bd
-                    || (d == bd && same_first && !b_first && freq.saturating_mul(3) >= bf)
-                    || (d == bd && same_first == b_first && freq > bf)
+    let Some(d) = damerau_levenshtein_osa(in_chars, &cand_chars, max_dist) else {
+        return;
+    };
+    if d == 0 {
+        return;
+    }
+
+    let freq = freqs[id as usize];
+    let w_cost = weighted_ru_edit_cost(in_chars, &cand_chars);
+    let freq_log = (freq as f64 + 1.0).log10() as f32;
+    let first_bonus = if cand_chars[0] == in_chars[0] { -0.15 } else { 0.0 };
+    // Чем меньше score, тем лучше кандидат (учитываем ЙЦУКЕН-близость и частотность)
+    let score = w_cost * 2.2 - freq_log * 0.48 + first_bonus;
+
+    let replace = match *best {
+        None => true,
+        Some((best_score, _, _, _)) => score < best_score,
+    };
+    if replace {
+        *best = Some((score, d, freq, id));
+    }
+}
+
+fn ru_key_pos(c: char) -> Option<(f32, f32)> {
+    match c {
+        'ё' => Some((0.0, -0.5)),
+        'й' => Some((1.0, 0.0)), 'ц' => Some((1.0, 1.0)), 'у' => Some((1.0, 2.0)),
+        'к' => Some((1.0, 3.0)), 'е' => Some((1.0, 4.0)), 'н' => Some((1.0, 5.0)),
+        'г' => Some((1.0, 6.0)), 'ш' => Some((1.0, 7.0)), 'щ' => Some((1.0, 8.0)),
+        'з' => Some((1.0, 9.0)), 'х' => Some((1.0, 10.0)), 'ъ' => Some((1.0, 11.0)),
+        'ф' => Some((2.0, 0.25)), 'ы' => Some((2.0, 1.25)), 'в' => Some((2.0, 2.25)),
+        'а' => Some((2.0, 3.25)), 'п' => Some((2.0, 4.25)), 'р' => Some((2.0, 5.25)),
+        'о' => Some((2.0, 6.25)), 'л' => Some((2.0, 7.25)), 'д' => Some((2.0, 8.25)),
+        'ж' => Some((2.0, 9.25)), 'э' => Some((2.0, 10.25)),
+        'я' => Some((3.0, 0.75)), 'ч' => Some((3.0, 1.75)), 'с' => Some((3.0, 2.75)),
+        'м' => Some((3.0, 3.75)), 'и' => Some((3.0, 4.75)), 'т' => Some((3.0, 5.75)),
+        'ь' => Some((3.0, 6.75)), 'б' => Some((3.0, 7.75)), 'ю' => Some((3.0, 8.75)),
+        _ => None,
+    }
+}
+
+fn is_adjacent(a: char, b: char) -> bool {
+    let (Some((r1, c1)), Some((r2, c2))) = (ru_key_pos(a), ru_key_pos(b)) else {
+        return false;
+    };
+    let dr = r1 - r2;
+    let dc = c1 - c2;
+    (dr * dr + dc * dc) <= 1.85
+}
+
+fn is_phonetic_pair(a: char, b: char) -> bool {
+    matches!(
+        (a, b),
+        ('и', 'е') | ('е', 'и') | ('а', 'о') | ('о', 'а') | ('е', 'я') | ('я', 'е')
+            | ('и', 'я') | ('я', 'и') | ('т', 'ч') | ('ч', 'т') | ('з', 'с') | ('с', 'з')
+            | ('д', 'т') | ('т', 'д') | ('б', 'п') | ('п', 'б') | ('в', 'ф') | ('ф', 'в')
+            | ('г', 'к') | ('к', 'г') | ('ж', 'ш') | ('ш', 'ж') | ('и', 'й') | ('й', 'и')
+            | ('ь', 'ъ') | ('ъ', 'ь')
+    )
+}
+
+fn extra_key_cost(typed: &[char], idx: usize) -> f32 {
+    let ch = typed[idx];
+    let left = idx.checked_sub(1).map(|i| typed[i]);
+    let right = typed.get(idx + 1).copied();
+    if left == Some(ch) || right == Some(ch) {
+        0.45 // Случайное двойное нажатие
+    } else if left.map_or(false, |l| is_adjacent(ch, l))
+        || right.map_or(false, |r| is_adjacent(ch, r))
+    {
+        0.50 // Задел соседнюю клавишу (например, "блоя" -> "бля")
+    } else {
+        1.0
+    }
+}
+
+fn weighted_ru_edit_cost(typed: &[char], cand: &[char]) -> f32 {
+    let m = typed.len();
+    let n = cand.len();
+    let cols = n + 1;
+    let mut dp = vec![0.0f32; (m + 1) * cols];
+
+    for i in 1..=m {
+        dp[i * cols] = dp[(i - 1) * cols] + extra_key_cost(typed, i - 1);
+    }
+    for j in 1..=n {
+        dp[j] = dp[j - 1] + 0.78;
+    }
+
+    for i in 1..=m {
+        for j in 1..=n {
+            let sub_cost = if typed[i - 1] == cand[j - 1] {
+                0.0
+            } else if is_adjacent(typed[i - 1], cand[j - 1]) {
+                0.60
+            } else if is_phonetic_pair(typed[i - 1], cand[j - 1]) {
+                0.68
+            } else {
+                1.0
+            };
+
+            let del = dp[(i - 1) * cols + j] + extra_key_cost(typed, i - 1);
+            let ins = dp[i * cols + (j - 1)] + 0.78;
+            let sub = dp[(i - 1) * cols + (j - 1)] + sub_cost;
+            let mut v = del.min(ins).min(sub);
+
+            if i > 1 && j > 1 && typed[i - 1] == cand[j - 2] && typed[i - 2] == cand[j - 1] {
+                v = v.min(dp[(i - 2) * cols + (j - 2)] + 0.62);
             }
-        };
-        if replace {
-            *best = Some((d, same_first, freq, id));
+            dp[i * cols + j] = v;
         }
     }
+    dp[m * cols + n]
 }
 
 fn damerau_levenshtein_osa(a: &[char], b: &[char], max_dist: usize) -> Option<usize> {
@@ -456,9 +486,5 @@ fn damerau_levenshtein_osa(a: &[char], b: &[char], max_dist: usize) -> Option<us
     }
 
     let d = prev[n];
-    if d <= max_dist {
-        Some(d)
-    } else {
-        None
-    }
+    if d <= max_dist { Some(d) } else { None }
 }
