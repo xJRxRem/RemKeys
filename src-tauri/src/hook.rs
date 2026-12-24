@@ -29,6 +29,7 @@ pub fn start_hook_thread(
 mod win {
     use std::path::PathBuf;
     use std::ptr;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
@@ -423,7 +424,7 @@ mod win {
         let mut inputs = Vec::with_capacity(text.len() * 2);
         for ch in text.chars() {
             let mut buf = [0u16; 2];
-            for &unit in ch.encode_utf16(&mut buf) {
+            for &mut unit in ch.encode_utf16(&mut buf) {
                 inputs.push(INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
