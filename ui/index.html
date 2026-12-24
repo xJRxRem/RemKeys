@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RemKeys</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient"></div>
+  <div class="app-shell">
+    <!-- Левая панель -->
+    <aside class="sidebar">
+      <div class="brand" data-tauri-drag-region>
+        <div class="brand-badge"><span>R</span></div>
+        <div class="brand-meta">
+          <div class="brand-title">RemKeys</div>
+          <div class="brand-sub">Умный ввод</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="home">
+          <svg viewBox="0 0 24 24"><path d="M4 11.5 12 4l8 7.5V20a1 1 0 0 1-1 1h-4.5v-5.5h-5V21H5a1 1 0 0 1-1-1v-8.5Z"/></svg>
+          <span>Главная</span>
+        </button>
+        <button class="nav-item" data-tab="text">
+          <svg viewBox="0 0 24 24"><path d="M5 6h14M12 6v13M8 19h8"/></svg>
+          <span>Текст</span>
+        </button>
+        <button class="nav-item" data-tab="sounds">
+          <svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Zm4.5 3.5a5 5 0 0 1 0 7m3-9.5a8.5 8.5 0 0 1 0 12"/></svg>
+          <span>Звуки</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1-1.9 3.3-.2-.1a1.6 1.6 0 0 0-1.9.4l-.1.2h-3.8l-.1-.2a1.6 1.6 0 0 0-1.9-.4l-.2.1-1.9-3.3.1-.1a1.6 1.6 0 0 0 .3-1.8v-.2a1.6 1.6 0 0 0-1.4-1h-.2v-3.8h.2a1.6 1.6 0 0 0 1.4-1v-.2a1.6 1.6 0 0 0-.3-1.8l-.1-.1 1.9-3.3.2.1a1.6 1.6 0 0 0 1.9-.4l.1-.2h3.8l.1.2a1.6 1.6 0 0 0 1.9.4l.2-.1 1.9 3.3-.1.1a1.6 1.6 0 0 0-.3 1.8v.2a1.6 1.6 0 0 0 1.4 1h.2v3.8h-.2a1.6 1.6 0 0 0-1.4 1Z"/></svg>
+          <span>Настройки</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="pauseBtn" class="status-pill">
+          <span class="status-dot"></span>
+          <span id="statusText">Активно</span>
+        </button>
+        <div class="local-note">Всё локально · текст не покидает ПК</div>
+      </div>
+    </aside>
+
+    <!-- Правая часть -->
+    <div class="main-wrap">
+      <div class="titlebar" data-tauri-drag-region>
+        <div class="drag-spacer" data-tauri-drag-region></div>
+        <div class="win-controls">
+          <button id="btnMin" class="win-btn" title="Свернуть">—</button>
+          <button id="btnClose" class="win-btn win-close" title="Свернуть в трей">×</button>
+        </div>
+      </div>
+
+      <main class="content">
+        <!-- ГЛАВНАЯ -->
+        <section id="tab-home" class="tab-panel active">
+          <h1 class="page-title">Главная</h1>
+
+          <div class="kpi-grid">
+            <div class="glass-card kpi-card">
+              <div class="kpi-value" id="kpiFixes">0</div>
+              <div class="kpi-label">Исправлено слов</div>
+            </div>
+            <div class="glass-card kpi-card">
+              <div class="kpi-value" id="kpiSaved">0</div>
+              <div class="kpi-label">Сэкономлено нажатий</div>
+            </div>
+            <div class="glass-card kpi-card">
+              <div class="kpi-value" id="kpiUndone">0</div>
+              <div class="kpi-label">Отменено двойным Shift</div>
+            </div>
+            <div class="glass-card kpi-card">
+              <div class="kpi-value" id="kpiAccuracy">100%</div>
+              <div class="kpi-label">Без отмен</div>
+            </div>
+          </div>
+
+          <div class="glass-bar" id="homeSummary">
+            Режим: Баланс · Отмена: двойной Shift · Локальный движок работает в фоне
+          </div>
+
+          <div class="glass-card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Живая клавиатура</div>
+                <div class="card-sub">Подсвечивает клавиши в реальном времени — текст никуда не записывается</div>
+              </div>
+              <button class="pill-btn ghost small" id="resetStatsBtn">Сбросить</button>
+            </div>
+            <div id="liveKeyboard" class="keyboard-grid"></div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-title">Исправлений в день</div>
+            <div class="card-sub">Статистика за последние 7 дней</div>
+            <div id="dailyChart" class="chart-wrap"></div>
+          </div>
+        </section>
+
+        <!-- ТЕКСТ -->
+        <section id="tab-text" class="tab-panel">
+          <h1 class="page-title">Текст</h1>
+
+          <div class="glass-card">
+            <div class="row-between">
+              <div>
+                <div class="card-title">Как исправлять</div>
+                <div class="card-sub" id="modeDesc">Оптимальный баланс между точностью и активностью</div>
+              </div>
+              <div class="segmented" id="modeSeg">
+                <button data-value="careful">Бережно</button>
+                <button data-value="balance" class="active">Баланс</button>
+                <button data-value="bold">Смело</button>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="row-between">
+              <div>
+                <div class="row-title">Подсказки у курсора <span class="badge">Шаг 3</span></div>
+                <div class="card-sub">Дописывает слово по Tab, когда продолжение почти очевидно</div>
+              </div>
+              <label class="toggle"><input type="checkbox" data-bind="cursor_hints" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <!-- Что исправлять -->
+          <div class="accordion open">
+            <button class="acc-head">
+              <div class="icon-box">✓</div>
+              <div class="acc-meta">
+                <div class="row-title">Что исправлять</div>
+                <div class="card-sub">Опечатки, раскладка, пробелы</div>
+              </div>
+              <span class="chevron">⌄</span>
+            </button>
+            <div class="acc-body">
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Раскладка без стирания</div>
+                  <div class="card-sub">ghbdtn → Привет, руддщ → hello (по пробелу)</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="fix_layout" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Опечатки <span class="badge">Шаг 2</span></div>
+                  <div class="card-sub">Подключим частотный словарь symspell_rs</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="fix_typos" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Слипшиеся слова <span class="badge">Шаг 2</span></div>
+                  <div class="card-sub">какдела → как дела</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="fix_spaces" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Знаки и заглавные -->
+          <div class="accordion open">
+            <button class="acc-head">
+              <div class="icon-box">AA</div>
+              <div class="acc-meta">
+                <div class="row-title">Знаки и заглавные</div>
+                <div class="card-sub">Запятые, имена, буква ё, окончания</div>
+              </div>
+              <span class="chevron">⌄</span>
+            </button>
+            <div class="acc-body">
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Имена и города</div>
+                  <div class="card-sub">саша → Саша, в москве → в Москве</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="rule_names_cities" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Начало предложения</div>
+                  <div class="card-sub">С большой буквы после точки, ! и ?</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="rule_sentence_start" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Две заглавные</div>
+                  <div class="card-sub">ПРивет → Привет</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="rule_double_caps" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Запятые</div>
+                  <div class="card-sub">Перед но, а, что, чтобы, если, который</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="rule_commas" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Окончания <span class="badge">Шаг 2</span></div>
+                  <div class="card-sub">он приехала → он приехал (подключим rumorph)</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="rule_endings" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Буква ё</div>
+                  <div class="card-sub">еще → ещё, зеленый → зелёный</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="rule_yo" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Слово дважды</div>
+                  <div class="card-sub">в в магазин → в магазин</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="rule_repeat_word" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Мои слова -->
+          <div class="accordion open">
+            <button class="acc-head">
+              <div class="icon-box">★</div>
+              <div class="acc-meta">
+                <div class="row-title">Мои слова</div>
+                <div class="card-sub">Свой словарь исключений и сокращения</div>
+              </div>
+              <span class="chevron">⌄</span>
+            </button>
+            <div class="acc-body">
+              <div class="field-block">
+                <div class="row-title">Мои слова</div>
+                <div class="card-sub">Программа их не исправляет и сохраняет твой регистр</div>
+                <div class="inline-form">
+                  <input id="myWordInput" type="text" class="pill-input" placeholder="Например, RemKeys или кринжово" />
+                  <button id="addMyWordBtn" class="pill-btn">Добавить</button>
+                </div>
+                <div id="myWordsList" class="chip-list"></div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="field-block">
+                <div class="row-title">Сокращения</div>
+                <div class="card-sub">Набери коротко и пробел: программа напишет полностью</div>
+                <div class="inline-form">
+                  <input id="scTrigger" type="text" class="pill-input short" placeholder="кд" />
+                  <span class="arrow-sep">→</span>
+                  <input id="scExpansion" type="text" class="pill-input" placeholder="как дела" />
+                  <button id="addShortcutBtn" class="pill-btn">Добавить</button>
+                </div>
+                <div id="shortcutsList" class="chip-list"></div>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Готовые сокращения</div>
+                  <div class="card-sub">спс → спасибо, пж → пожалуйста, мб → может быть, оч → очень и ещё ~30</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="builtin_shortcuts" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Отмена и подтверждение -->
+          <div class="accordion">
+            <button class="acc-head">
+              <div class="icon-box">↺</div>
+              <div class="acc-meta">
+                <div class="row-title">Отмена и подтверждение</div>
+                <div class="card-sub">Двойной Shift, Backspace, безопасный Enter</div>
+              </div>
+              <span class="chevron">⌄</span>
+            </button>
+            <div class="acc-body">
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Двойной Shift отменяет исправление</div>
+                  <div class="card-sub">Два быстрых нажатия Shift вернут слово ровно как было</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="double_shift_undo" /><span class="slider"></span></label>
+              </div>
+              <div class="card-sub" style="padding:6px 0 2px;">Enter и стрелки сбрасывают буфер, чтобы сообщения в чатах никогда не ломались.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ЗВУКИ -->
+        <section id="tab-sounds" class="tab-panel">
+          <h1 class="page-title">Звуки</h1>
+          <div class="glass-bar">
+            Прослушивание работает прямо сейчас при клике по пресетам. Глобальный звук при печати по всей Windows подключим на Шаге 3.
+          </div>
+
+          <div class="glass-card">
+            <div class="two-col-toggles">
+              <div class="row-between">
+                <div>
+                  <div class="row-title">Звук клавиш</div>
+                  <div class="card-sub">В играх тишина</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="sound_keys_enabled" /><span class="slider"></span></label>
+              </div>
+              <div class="row-between">
+                <div>
+                  <div class="row-title">Звук исправления</div>
+                  <div class="card-sub">Мягкий сигнал при замене слова</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="sound_fix_enabled" /><span class="slider"></span></label>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="slider-group">
+              <div class="slider-row">
+                <span>Громкость <strong id="valVolume">60%</strong></span>
+                <input type="range" min="0" max="100" data-range="sound_volume" />
+              </div>
+              <div class="slider-row">
+                <span>Высота звука</span>
+                <input type="range" min="0" max="100" data-range="sound_pitch" />
+              </div>
+              <div class="slider-row">
+                <span>Длина звука</span>
+                <input type="range" min="0" max="100" data-range="sound_length" />
+              </div>
+              <div class="slider-row">
+                <span>Живость: насколько нажатия разные</span>
+                <input type="range" min="0" max="100" data-range="sound_liveliness" />
+              </div>
+            </div>
+
+            <div class="setting-row" style="padding-bottom:0;">
+              <div class="row-title">Пробел и Enter звучат ниже</div>
+              <label class="toggle"><input type="checkbox" data-bind="sound_deep_space_enter" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div id="soundPresetGrid" class="preset-grid"></div>
+        </section>
+
+        <!-- НАСТРОЙКИ -->
+        <section id="tab-settings" class="tab-panel">
+          <h1 class="page-title">Настройки</h1>
+
+          <div class="glass-card">
+            <div class="setting-row">
+              <div class="row-title">Тема</div>
+              <div class="segmented" id="themeSeg">
+                <button data-value="dark" class="active">Тёмная</button>
+                <button data-value="light">Светлая</button>
+                <button data-value="system">Как в Windows</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-title">Язык</div>
+              <div class="segmented" id="langSeg">
+                <button data-value="system">Как в Windows</button>
+                <button data-value="ru" class="active">Русский</button>
+                <button data-value="en">English</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="row-title">Запускать вместе с Windows</div>
+                <div class="card-sub">Работает незаметно в трее</div>
+              </div>
+              <label class="toggle"><input type="checkbox" data-bind="autostart" /><span class="slider"></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="row-title">Эконом-режим</div>
+                <div class="card-sub">Без размытия, анимации и лишних эффектов</div>
+              </div>
+              <label class="toggle"><input type="checkbox" data-bind="eco_mode" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <!-- Анимация исправления -->
+          <div class="accordion open">
+            <button class="acc-head">
+              <div class="icon-box">✦</div>
+              <div class="acc-meta">
+                <div class="row-title">Анимация исправления <span class="badge">Оверлей — Шаг 3</span></div>
+                <div class="card-sub">Вид, цвет, скорость (нажми на слово для теста)</div>
+              </div>
+              <span class="chevron">⌄</span>
+            </button>
+            <div class="acc-body">
+              <div class="setting-row">
+                <div class="row-title">Когда слово исправлено</div>
+                <div class="segmented compact" id="animTypeSeg">
+                  <button data-value="none">Нет</button>
+                  <button data-value="blink">Блик</button>
+                  <button data-value="arc">Дуга</button>
+                  <button data-value="wave">Волна</button>
+                  <button data-value="glow" class="active">Сияние</button>
+                  <button data-value="sparks">Искры</button>
+                </div>
+              </div>
+
+              <div class="anim-preview" id="animPreviewBox" title="Нажми, чтобы проиграть анимацию">
+                <span id="animPreviewWord">прекрасно</span>
+              </div>
+
+              <div class="setting-row">
+                <span>Цвет</span>
+                <div id="colorDots" class="color-dots"></div>
+              </div>
+
+              <div class="slider-group">
+                <div class="slider-row">
+                  <span>Свой цвет</span>
+                  <input type="range" min="0" max="360" data-range="anim_hue" class="hue-slider" />
+                </div>
+                <div class="slider-row">
+                  <span>Насыщенность</span>
+                  <input type="range" min="0" max="100" data-range="anim_saturation" />
+                </div>
+                <div class="slider-row">
+                  <span>Перелив</span>
+                  <input type="range" min="0" max="100" data-range="anim_shimmer" />
+                </div>
+                <div class="slider-row">
+                  <span>Скорость</span>
+                  <input type="range" min="15" max="100" data-range="anim_speed" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Программы -->
+          <div class="accordion open">
+            <button class="acc-head">
+              <div class="icon-box">⊞</div>
+              <div class="acc-meta">
+                <div class="row-title">Программы</div>
+                <div class="card-sub">Где работать, а где молчать</div>
+              </div>
+              <span class="chevron">⌄</span>
+            </button>
+            <div class="acc-body">
+              <div class="setting-row">
+                <div>
+                  <div class="row-title">Работать на полном экране</div>
+                  <div class="card-sub">Браузер, редактор или чат во весь экран остаются с автозаменой. Эксклюзивные игры программа не трогает</div>
+                </div>
+                <label class="toggle"><input type="checkbox" data-bind="work_in_fullscreen" /><span class="slider"></span></label>
+              </div>
+              <div id="programsList"></div>
+              <div class="inline-form" style="margin-top:12px;">
+                <input id="progExeInput" type="text" class="pill-input" placeholder="Добавить процесс (например, game.exe)" />
+                <button id="addProgBtn" class="pill-btn">Добавить</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
