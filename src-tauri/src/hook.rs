@@ -86,7 +86,6 @@ mod win {
         let (tx, rx) = mpsc::channel::<RawKeyEvent>();
         let _ = HOOK_TX.set(tx);
 
-        // Рабочий поток: словарь грузится здесь, поэтому окно открывается сразу
         thread::spawn(move || {
             let dict = Dict::load();
             let mut engine = TextEngine::default();
@@ -119,12 +118,14 @@ mod win {
                                         last_shift_tap = None;
                                         if let Some((bs, restore, restore_lang)) = engine.take_undo() {
                                             if should_process_foreground(&cfg_snapshot) {
-                                                thread::sleep(Duration::from_millis(12));
+                                                thread::sleep(Duration::from_millis(6));
                                                 send_backspaces(bs);
+                                                thread::sleep(Duration::from_millis(8));
                                                 send_unicode(&restore);
                                                 if let Some(lang) = restore_lang {
                                                     switch_active_layout(lang, last_ru_hkl, last_en_hkl);
                                                 }
+                                                let _ = app.emit("fix-kind", "Отмена");
                                                 if let Ok(mut st) = stats.lock() {
                                                     st.record_undo();
                                                     save_stats(&data_dir, &st);
@@ -151,7 +152,6 @@ mod win {
                 }
                 last_shift_tap = None;
 
-                // Смена окна сбрасывает контекст, чтобы запятые не утекали между чатами
                 let fg_hwnd = unsafe { GetForegroundWindow() } as usize;
                 if fg_hwnd != last_hwnd {
                     last_hwnd = fg_hwnd;
@@ -197,14 +197,16 @@ mod win {
 
                 if ev.vk == VK_SPACE as u32 {
                     if let Some(corr) = engine.on_space(active_lang, &cfg_snapshot, &dict) {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(6));
                         send_backspaces(corr.backspaces);
                         if !corr.replacement.is_empty() {
+                            thread::sleep(Duration::from_millis(8));
                             send_unicode(&corr.replacement);
                         }
                         if let Some(target_lang) = corr.switch_layout {
                             switch_active_layout(target_lang, last_ru_hkl, last_en_hkl);
                         }
+                        let _ = app.emit("fix-kind", corr.kind);
                         if let Ok(mut st) = stats.lock() {
                             st.record_fix(corr.saved_keystrokes);
                             save_stats(&data_dir, &st);
@@ -222,7 +224,6 @@ mod win {
             }
         });
 
-        // Поток низкоуровневого хука клавиатуры
         thread::spawn(move || unsafe {
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), ptr::null_mut(), 0);
             if hook.is_null() {
