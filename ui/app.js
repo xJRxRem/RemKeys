@@ -3,6 +3,7 @@ const listen = window.__TAURI__ ? window.__TAURI__.event.listen : async () => {}
 
 let cfg = null;
 let audioCtx = null;
+let lastFixKind = "—";
 
 const SOUND_PRESETS = [
   { id: "juicy", name: "Сочная", desc: "Глухой и плотный удар", freq: 210, q: 1.8, decay: 0.065, wave: "triangle" },
@@ -41,6 +42,9 @@ const MODE_DESCS = {
 };
 
 async function init() {
+  const brandSub = document.querySelector(".brand-sub");
+  if (brandSub) brandSub.textContent = "Умный ввод · v0.2.1";
+
   buildKeyboard();
   buildSoundPresets();
   buildColorDots();
@@ -68,6 +72,13 @@ async function init() {
   await listen("stats-updated", async () => {
     const s = await invoke("get_stats");
     if (s) renderStats(s);
+  });
+
+  await listen("fix-kind", (e) => {
+    if (e.payload) {
+      lastFixKind = e.payload;
+      updateHomeSummary();
+    }
   });
 
   await listen("key-pulse", (e) => {
@@ -230,6 +241,15 @@ function applyThemeAndEco() {
   document.documentElement.dataset.eco = cfg.eco_mode ? "true" : "false";
 }
 
+function updateHomeSummary() {
+  if (!cfg) return;
+  const modeLabel = { careful: "Бережно", balance: "Баланс", bold: "Смело" }[cfg.mode] || "Баланс";
+  const commasLabel = cfg.rule_commas ? "вкл" : "выкл";
+  const disabledProgs = (cfg.programs || []).filter((p) => !p.enabled).length;
+  document.getElementById("homeSummary").textContent =
+    `Режим: ${modeLabel} · Запятые: ${commasLabel} · Исключений: ${disabledProgs} · Последнее: ${lastFixKind}`;
+}
+
 function syncUI() {
   const pauseBtn = document.getElementById("pauseBtn");
   const statusText = document.getElementById("statusText");
@@ -251,10 +271,7 @@ function syncUI() {
   setSeg("langSeg", cfg.language);
   setSeg("animTypeSeg", cfg.anim_type);
 
-  const modeLabel = { careful: "Бережно", balance: "Баланс", bold: "Смело" }[cfg.mode] || "Баланс";
-  const disabledProgs = (cfg.programs || []).filter((p) => !p.enabled).length;
-  document.getElementById("homeSummary").textContent =
-    `Режим: ${modeLabel} · Отмена: двойной Shift · Исключений программ: ${disabledProgs}`;
+  updateHomeSummary();
 
   document.querySelectorAll(".preset-card").forEach((c) => {
     c.classList.toggle("selected", c.dataset.id === cfg.sound_preset);
